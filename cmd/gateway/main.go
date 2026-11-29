@@ -9,6 +9,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -56,6 +57,12 @@ type options struct {
 	adminListenAddr string
 	allowLoopback   bool
 	pprofListen     string
+
+	// 数据面 TLS（2026-11-29，SDD 20261129-secure-transport §3.2）：
+	// 非环回监听必须给证书；clientCA 非空 ⇒ 启用 mTLS（校验客户端证书）。
+	tlsCert     string
+	tlsKey      string
+	tlsClientCA string
 
 	cancelGrace           time.Duration
 	cancelGraceByProvider map[string]time.Duration
@@ -132,6 +139,10 @@ func parseFlags(args []string) (*options, error) {
 	fs.StringVar(&opts.ratesPath, "r", defaultRatesPath, "同 --rates")
 	fs.StringVar(&opts.listenAddr, "listen", defaultListenAddr, "数据面监听地址（host:port）")
 	fs.StringVar(&opts.listenAddr, "l", defaultListenAddr, "同 --listen")
+
+	fs.StringVar(&opts.tlsCert, "tls-cert", "", "数据面 TLS 证书路径（非环回监听时必填）")
+	fs.StringVar(&opts.tlsKey, "tls-key", "", "数据面 TLS 私钥路径（与 --tls-cert 成对）")
+	fs.StringVar(&opts.tlsClientCA, "tls-client-ca", "", "客户端 CA 路径（给了就启用 mTLS：校验每个连入的客户端证书）")
 
 	fs.StringVar(&opts.adminListenAddr, "admin-listen", "", "管理面监听地址（默认关闭；须内网 IP，⛔ 不绑公网）")
 	fs.StringVar(&opts.adminListenAddr, "a", "", "同 --admin-listen")
@@ -307,11 +318,44 @@ func run(args []string, stdout io.Writer) int {
 	}
 
 	// 数据面。
-	dataSrv := &http.Server{Addr: opts.listenAddr, Handler: srv.Handler()}
+	//
+	// ⚠️ 2026-11-29（SDD 20261129-secure-transport §3.2）：**非环回必须 TLS**。
+	// 【现象】改前无论绑哪都 `ListenAndServe` 明文 —— 绑 0.0.0.0 时同网段任何设备
+	// 可直接读到 prompt、工具输出与上游 API key（§2.2 的「内网明文」典型错误）。
+	// 【为什么不自动降级】降级成明文等于把「配置漏了证书」变成静默的安全事故；
+	// 这里选择**拒绝启动**，让问题在部署时就暴露。
+	// 【为什么不强制所有监听都 TLS】本机开发（127.0.0.1）先生成证书是纯摩擦，
+	// 且环回流量不出内核；边界放在「环回 vs 非环回」。
+	tlsOn := opts.tlsCert != "" || opts.tlsKey != ""
+	if err := server.ValidateDataAddr(opts.listenAddr, tlsOn); err != nil {
+		logger.Error("数据面拒绝启动", "err", err)
+		return 1
+	}
+	var dataTLS *tls.Config
+	if tlsOn {
+		if opts.tlsCert == "" || opts.tlsKey == "" {
+			logger.Error("数据面 TLS 参数不成对：--tls-cert 与 --tls-key 必须同时给")
+			return 1
+		}
+		cfg, err := server.BuildTLSConfig(opts.tlsCert, opts.tlsKey, opts.tlsClientCA)
+		if err != nil {
+			logger.Error("数据面 TLS 装配失败", "err", err)
+			return 1
+		}
+		dataTLS = cfg
+	}
+	dataSrv := &http.Server{Addr: opts.listenAddr, Handler: srv.Handler(), TLSConfig: dataTLS}
 	dataErr := make(chan error, 1)
 	go func() {
-		logger.Info("数据面启动", "addr", opts.listenAddr)
-		if err := dataSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Info("数据面启动", "addr", opts.listenAddr, "tls", tlsOn,
+			"mtls", opts.tlsClientCA != "")
+		var err error
+		if tlsOn {
+			err = dataSrv.ListenAndServeTLS(opts.tlsCert, opts.tlsKey)
+		} else {
+			err = dataSrv.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			dataErr <- err
 		}
 	}()
