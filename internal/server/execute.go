@@ -202,7 +202,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, mode inboundMode
 	defer stopWatch()
 
 	// 11. 执行（恒流式：stream 参数只决定客户端侧返回形态，统一 SDD 3.7）。
-	s.runAttempts(w, r, h, req, mode, ep, &res, ad, int64(estInput+outCap))
+	s.runAttempts(w, r, h, req, mode, ep, &res, ad, int64(estInput+outCap), 0)
 }
 
 // clientRequestID 取本轮唯一标识：ctx（鉴权中间件统一生成）优先，其次客户端头，
@@ -549,6 +549,10 @@ func (s *Server) watchClient(r *http.Request, h *execHandle) (stop func()) {
 // handleContextExceeded 处理上下文越界：走 context_window 专用降级链；
 // 无链 / 链内无可用大窗口端点 ⇒ 显式报 400 context_exceeded（⛔ 不静默截断）。
 func (s *Server) handleContextExceeded(w http.ResponseWriter, r *http.Request, h *execHandle, req *core.Request, mode inboundMode, ep *registry.Endpoint, res *core.Resolution, ad adapter.Adapter, ctxErr error) {
+	// 超限通道同样要留下「实际服务端点」证据：先记主端点，切换成功再覆盖。
+	// 否则 AC-19 只能看到 400/200，无法区分「原端点拒绝」与「备用端点接手」。
+	w.Header().Set("X-Gateway-Endpoint", ep.Name)
+	w.Header().Set("X-Gateway-Fallbacks", "0")
 	chain, err := routing.SelectChain(s.curReg().FallbackChains, ep.Name, routing.FailContextWindow)
 	if err != nil {
 		s.writeDetail(w, gwerrors.New(core.ErrContextExceeded, http.StatusBadRequest, "context_exceeded", security.Redact(ctxErr.Error())))
@@ -579,8 +583,10 @@ func (s *Server) handleContextExceeded(w http.ResponseWriter, r *http.Request, h
 		}
 		nres.SupportsPreviousResponseID = nad.SupportsPreviousResponseID()
 		*res = nres
+		w.Header().Set("X-Gateway-Endpoint", next.Name)
+		w.Header().Set("X-Gateway-Fallbacks", "1")
 		// 降级目标作为本轮主执行（上下文专用链，独立于通用降级链）。
-		s.runAttempts(w, r, h, req, mode, next, res, nad, int64(estInput+outCap))
+		s.runAttempts(w, r, h, req, mode, next, res, nad, int64(estInput+outCap), 1)
 		return
 	}
 	s.writeDetail(w, gwerrors.New(core.ErrContextExceeded, http.StatusBadRequest, "context_exceeded", security.Redact(ctxErr.Error())))
@@ -599,12 +605,18 @@ func (s *Server) handleContextExceeded(w http.ResponseWriter, r *http.Request, h
 // 取消 ⇒ 立即收口，⛔ 不触发任何一族（7.5，SC-5）；轮换 / 降级只在
 // 「尚未向客户端提交」时进行（流式转发后重放会向客户端发重复内容）。
 // span 按端点持有：令牌轮换合并进同一 span，降级换端点才另起（统一 SDD 6.2）。
-func (s *Server) runAttempts(w http.ResponseWriter, r *http.Request, h *execHandle, req *core.Request, mode inboundMode, ep *registry.Endpoint, res *core.Resolution, ad adapter.Adapter, est int64) {
+func (s *Server) runAttempts(w http.ResponseWriter, r *http.Request, h *execHandle, req *core.Request, mode inboundMode, ep *registry.Endpoint, res *core.Resolution, ad adapter.Adapter, est int64, initialFallbacks int) {
 	var counters routing.AttemptCounters
 	var rotations int
 	brk := s.breakerFor(ep.Name)
 	span := s.startEndpointSpan(ep, res, req, ad)
+	// 降级可观测性（2026-11-29 C6-S1/S2 联调补齐）：响应体 model 字段面向调用方、
+	// 回填的是请求别名 ⇒ 客户端无法判断「实际由哪个端点服务、有没有切换」。
+	// 这里用 additive 响应头给出唯一可判定的信号：成功/失败/流式都带；缺头 = 未知。
+	// ⛔ 不改响应体 model 语义（现有调用方契约），⛔ 不把切换次数填进错误体。
+	w.Header().Set("X-Gateway-Fallbacks", strconv.Itoa(initialFallbacks))
 	for {
+		w.Header().Set("X-Gateway-Endpoint", ep.Name)
 		if h.isCancelled() {
 			s.endEndpointSpan(span, h, nil, gwerrors.New(core.ErrCancelled, 499, "cancelled", "执行已取消"))
 			s.writeOutcome(w, r, h, req, mode, nil, nil, true)
@@ -698,6 +710,8 @@ func (s *Server) runAttempts(w http.ResponseWriter, r *http.Request, h *execHand
 		}
 		nres.SupportsPreviousResponseID = nad.SupportsPreviousResponseID()
 		counters.RecordFallback()
+		w.Header().Set("X-Gateway-Fallbacks", strconv.Itoa(initialFallbacks+counters.FallbackCount))
+		w.Header().Set("X-Gateway-Endpoint", next.Name)
 		s.endEndpointSpan(span, h, resp, detail) // 旧端点 span 收口
 		ep = next
 		*res = nres
