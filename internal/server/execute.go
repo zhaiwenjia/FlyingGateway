@@ -1022,10 +1022,28 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 			detail = gwerrors.New(core.ErrUpstreamError, http.StatusBadGateway, "stream_finish_failed", security.Redact(err.Error()))
 			s.observeExec(ep, req, resp.Usage, "failed")
 			return resp, degs, detail
-		} else if err := writeStreamBytes(w, b, &headWritten, mode); err != nil {
-			h.trigger(reasonClientDisconnect, false)
 		} else {
-			h.markWritten()
+			// ⚠️ 2026-11-30（SDD 20261130-user-billing §3.2）：流式的费用只能在
+			// **末帧**回传 —— 响应头在首帧就发出去了，而费用要到 Finish 之后才知道。
+			// 插在 `data: [DONE]` 之前：客户端读到 [DONE] 就结束，放后面等于没发。
+			// ⚠️ 只对 **chat 形状**的流注入：本帧的字段布局是
+			// `chat.completion.chunk`；Anthropic（`event: message_delta`）与
+			// Responses（`event: response.*`）是另外两套 SSE 形状，
+			// 插错形状会让对应 SDK 直接解析失败 —— 宁可这俩通道继续
+			// 「流式不带费用」（改造前所有流式都不带），也不塞一个异形帧。
+			// 非 chat 通道的费用在计费日志里（与这里同一个 `currentCost`）。
+			if mode == modeChat {
+				if c, ok := s.currentCost(h); ok {
+					if frame := buildCostFrame(c.CostMicros); len(frame) > 0 {
+						b = injectCostFrameBeforeDone(b, frame)
+					}
+				}
+			}
+			if err := writeStreamBytes(w, b, &headWritten, mode); err != nil {
+				h.trigger(reasonClientDisconnect, false)
+			} else {
+				h.markWritten()
+			}
 		}
 	}
 	s.observeExec(ep, req, resp.Usage, "ok")
