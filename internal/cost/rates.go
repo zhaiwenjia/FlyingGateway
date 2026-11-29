@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"time"
 )
 
@@ -165,6 +166,23 @@ func LoadRates(path string) (*Rates, error) {
 }
 
 // Lookup 按精确模型名查费率；无该模型 ⇒ nil（⛔ 不借用相似模型的价，5.7「未知费率的处理」）。
+// List 返回全部费率行（按 model 升序；**副本切片**，调用方改不到内部表）。
+//
+// ⚠️ 为什么要这个方法：`/v1/rates` 要把整表下发给 agent，让它算「预扣多少」。
+// 那个端点只读、且必须与计价**同一份数据** —— 让 agent 自己维护一份费率表
+// 迟早与网关漂移（同一次调用两边算出不同金额）。
+func (rs *Rates) List() []*ModelRate {
+	if rs == nil {
+		return nil
+	}
+	out := make([]*ModelRate, 0, len(rs.rows))
+	for _, row := range rs.rows {
+		out = append(out, row)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
+	return out
+}
+
 func (rs *Rates) Lookup(model string) *ModelRate {
 	if rs == nil {
 		return nil
