@@ -1008,10 +1008,20 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 			detail = gwerrors.New(core.ErrUpstreamError, http.StatusBadGateway, "stream_finish_failed", security.Redact(err.Error()))
 			s.observeExec(ep, req, resp.Usage, "failed")
 			return resp, degs, detail
-		} else if err := writeStreamBytes(w, b, &headWritten, mode); err != nil {
-			h.trigger(reasonClientDisconnect, false)
 		} else {
-			h.markWritten()
+			// ⚠️ 2026-11-30（SDD 20261130-user-billing §3.2）：流式的费用只能在
+			// **末帧**回传 —— 响应头在首帧就发出去了，而费用要到 Finish 之后才知道。
+			// 插在 `data: [DONE]` 之前：客户端读到 [DONE] 就结束，放后面等于没发。
+			if c, ok := s.currentCost(h); ok {
+				if frame := buildCostFrame(c.CostMicros); len(frame) > 0 {
+					b = injectCostFrameBeforeDone(b, frame)
+				}
+			}
+			if err := writeStreamBytes(w, b, &headWritten, mode); err != nil {
+				h.trigger(reasonClientDisconnect, false)
+			} else {
+				h.markWritten()
+			}
 		}
 	}
 	s.observeExec(ep, req, resp.Usage, "ok")

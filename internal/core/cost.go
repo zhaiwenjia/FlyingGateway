@@ -23,6 +23,15 @@ type Cost struct {
 	// CostCNY 是本次调用总费用（人民币元），保留 4 位小数。
 	CostCNY float64
 
+	// CostMicros 是本次调用总费用的**整数微元**（1 元 = 1e6 微元），
+	// 与 CostCNY 同源（CostMicros = round(CostCNY * 1e6)）。
+	//
+	// 【为什么还要一个整数】下游按用户记账（next_gen_agent_system 的
+	// agent_accounts.balance_micros）必须累加**精确整数**：浮点 0.0123
+	// 在二进制里不可精确表示，累加一万次就偏；而「分」粒度对单次调用
+	// （常在 0.1–1 分）又太粗 ⇒ 用微元作为唯一可信口径。
+	CostMicros int64
+
 	// ---- 美元（参考）----
 	// CostUSD 是本次调用总费用（美元），按固定汇率换算，保留 4 位小数。
 	CostUSD float64

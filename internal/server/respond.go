@@ -193,6 +193,20 @@ func flush(w http.ResponseWriter) {
 
 // writeOutcome 写终态响应：非流式 ⇒ EncodeResponse 一次返回；流式 ⇒ 终止帧已在
 // runEndpoint 收口（⛔ 不重复写）。
+// currentCost 取「这次调用该收多少钱」——**唯一取数口**。
+//
+// ⚠️ 为什么收口成一个函数：费用要同时出现在响应头、响应体 usage、流式末帧
+// 与计费日志四处。各算一遍迟早算出不同值（费率表可能在两次计算之间被热加载），
+// 而「同一次调用四个地方金额不一致」是最难解释的对账问题。
+func (s *Server) currentCost(h *execHandle) (core.Cost, bool) {
+	u := h.finalUsage()
+	rates := s.curRates()
+	if u == nil || rates == nil {
+		return core.Cost{}, false
+	}
+	return cost.CalculateCost(u, rates.Lookup(h.upstreamModelName()), h.startedAt), true
+}
+
 func (s *Server) writeOutcome(w http.ResponseWriter, r *http.Request, h *execHandle, req *core.Request, mode inboundMode, resp *core.Response, degs []core.Degradation, cancelled bool) {
 	if req.Stream {
 		return // 流式终态由 runEndpoint 的 Finish 收口
@@ -235,11 +249,20 @@ func (s *Server) writeOutcome(w http.ResponseWriter, r *http.Request, h *execHan
 	// 头值与日志逐字同值；resp.Usage 不保证在所有收拢路径上回填）。
 	// ⚠️ 流式响应头在首帧已发出、费用终值在末帧才知 ⇒ 流式不带费用头（费用以计费
 	// 日志 + 末帧 usage 为准，见接入契约）。
-	if u := h.finalUsage(); u != nil && s.curRates() != nil {
-		rate := s.curRates().Lookup(h.upstreamModelName())
-		c := cost.CalculateCost(u, rate, h.startedAt)
+	if c, ok := s.currentCost(h); ok {
 		w.Header().Set("X-Gateway-Cost-CNY", strconv.FormatFloat(c.CostCNY, 'f', 4, 64))
 		w.Header().Set("X-Gateway-Cost-Source", string(c.Source))
+		// ⚠️ 2026-11-30（SDD 20261130-user-billing §3.2）：整数微元是**权威口径**，
+		// 浮点 CNY 头只为兼容保留。同时把同一个值写进响应体的 usage，
+		// 让「只拿 body 的客户端」（如本仓 LLMClient）也能读到，两条路同源。
+		w.Header().Set("X-Gateway-Cost-Micros", strconv.FormatInt(c.CostMicros, 10))
+		if injected, ierr := injectCostIntoBody(body, c.CostMicros); ierr == nil {
+			body = injected
+		} else {
+			// 注入失败不阻断响应（费用头仍在），但必须留痕：静默失败会让
+			// 下游「收不到费用」看起来像「这次免费」。
+			s.logger.Warn("费用注入响应体失败", "err", ierr)
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)

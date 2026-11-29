@@ -83,6 +83,7 @@ func CalculateCost(usage *core.Usage, rate *ModelRate, callTime time.Time) core.
 
 	return core.Cost{
 		CostCNY:           round4(total),
+		CostMicros:        int64(math.Round(round4(total) * 1e6)),
 		CostUSD:           round4(total / usdToCNY),
 		InputCostCNY:      round4(inputCost),
 		CacheReadCostCNY:  round4(cacheReadCost),
@@ -106,10 +107,12 @@ func FromUSDTicks(ticks int64, rate *ModelRate) core.Cost {
 		ticks = 0 // 自报负值属协议异常，按 0 落账（⛔ 不产生负数）
 	}
 	usd := float64(ticks) / 1e10
+	cny := round4(usd * usdToCNY)
 	c := core.Cost{
-		CostCNY: round4(usd * usdToCNY),
-		CostUSD: round4(usd),
-		Source:  core.CostProviderReported,
+		CostCNY:    cny,
+		CostMicros: int64(math.Round(cny * 1e6)),
+		CostUSD:    round4(usd),
+		Source:     core.CostProviderReported,
 	}
 	if rate != nil {
 		// 自报费用不参与费率表计价 ⇒ 快照标识只记兜底费率行与时态来源，不标峰谷时段。
