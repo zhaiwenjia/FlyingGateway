@@ -121,4 +121,15 @@
       "priority": 0
     }
   ]
+  ,
+  "embeddings": [
+    {
+      "name": "local-embed",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "model": "bge-m3",
+      "upstream_model": "bge-m3",
+      "credential_ref": "EMBEDDING_API_KEY",
+      "timeout_s": 60
+    }
+  ]
 }

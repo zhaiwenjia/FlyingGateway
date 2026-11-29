@@ -214,10 +214,24 @@ OpenAI 兼容 HTTP API。注册表 `callers` 非空时，`/v1/*` 须带
 | `POST /v1/chat/completions` | Chat Completions 兼容（流式 / 非流式）。`model` 填注册表的模型别名      |
 | `POST /v1/responses`        | OpenAI Responses 兼容入口（同一转发管线）                                 |
 | `POST /v1/messages`        | Anthropic Messages 兼容入口（Anthropic SDK / Claude Code 类客户端可直连；同一转发管线） |
+| `POST /v1/embeddings`      | OpenAI 兼容 embedding（独立 `embeddings` 路由表；`model` 填 embedding 别名） |
 | `GET /v1/models`            | 列出注册表模型别名与能力（tools / stream / vision、上下文窗口、输出上限） |
 | `POST /v1/cancel`           | 显式取消在途执行，请求体 `{"client_request_id": "..."}`                 |
 | `GET /health`               | 存活探针（不鉴权）                                                        |
 | `GET /health/readiness`     | 就绪探针（不鉴权）：就绪 200 / 优雅关闭中 503                              |
+
+**Embedding 调用**（2026-11-30；独立于对话端点，`input` 支持字符串或字符串数组）：
+
+```bash
+curl http://127.0.0.1:8080/v1/embeddings \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"bge-m3","input":["会话到期判断","token 格式"]}'
+```
+
+`config/gateway.json` 的 `embeddings` 节登记 `base_url` / `model` / `upstream_model` /
+`credential_ref`；网关只做鉴权、路由、凭据注入与 usage 记账，⛔ 不解析向量语义。
+上游非 2xx 原状态透传（`Retry-After` 保留），错误原文脱敏。
 
 **非流式调用**：
 

@@ -185,18 +185,33 @@ type Registry struct {
 	// CredentialRateLimits 是上游令牌池的契约配额登记（多 key：per_key / shared / key_limits）。
 	CredentialRateLimits []CredentialRateLimit
 
-	endpoints []Endpoint             // 确定性排序后的全量端点
-	byModel   map[string][]*Endpoint // model 别名 → 候选端点（同 endpoints 排序）
-	rrCounter atomic.Uint64          // round_robin 轮转计数（显式计数器驱动，⛔ 不掺随机 / 时间）
+	endpoints   []Endpoint             // 确定性排序后的全量端点
+	byModel     map[string][]*Endpoint // model 别名 → 候选端点（同 endpoints 排序）
+	embeddings  []EmbeddingEndpoint
+	byEmbedding map[string]*EmbeddingEndpoint
+	rrCounter   atomic.Uint64 // round_robin 轮转计数（显式计数器驱动，⛔ 不掺随机 / 时间）
 }
 
 // fileWire 是配置文件顶层结构（统一 SDD 9.2）。
 type fileWire struct {
 	Strategy             string                `json:"strategy"`
 	Endpoints            []Endpoint            `json:"endpoints"`
+	Embeddings           []EmbeddingEndpoint   `json:"embeddings"`
 	FallbackChains       map[string][]string   `json:"fallback_chains"`
 	Callers              []Caller              `json:"callers"`
 	CredentialRateLimits []CredentialRateLimit `json:"credential_rate_limits"`
+}
+
+// EmbeddingEndpoint 是 /v1/embeddings 的独立路由表（2026-11-30）：
+// 对话端点与 embedding 端点能力不同，混在 endpoints 里会让「capabilities 三件」
+// 与上下文窗口校验被迫造假；独立表只收 embedding 需要的字段。
+type EmbeddingEndpoint struct {
+	Name          string  `json:"name"`
+	BaseURL       string  `json:"base_url"`
+	Model         string  `json:"model"`
+	UpstreamModel string  `json:"upstream_model"`
+	CredentialRef string  `json:"credential_ref"`
+	TimeoutS      float64 `json:"timeout_s"`
 }
 
 // ErrModelNotFound 是「模型不在注册表内」的哨兵错误（可 errors.Is 判定）。
@@ -251,6 +266,8 @@ func Load(path string) (*Registry, error) {
 		FallbackChains: make(map[routing.FailureKind][]string, len(doc.FallbackChains)),
 		endpoints:      make([]Endpoint, 0, len(doc.Endpoints)),
 		byModel:        make(map[string][]*Endpoint, len(doc.Endpoints)),
+		embeddings:     make([]EmbeddingEndpoint, 0, len(doc.Embeddings)),
+		byEmbedding:    make(map[string]*EmbeddingEndpoint, len(doc.Embeddings)),
 	}
 
 	seen := make(map[string]bool, len(doc.Endpoints))
@@ -264,6 +281,24 @@ func Load(path string) (*Registry, error) {
 		}
 		seen[ep.Name] = true
 		r.endpoints = append(r.endpoints, ep)
+	}
+
+	seenEmb := make(map[string]bool, len(doc.Embeddings))
+	for i := range doc.Embeddings {
+		ep := doc.Embeddings[i]
+		if err := validateEmbeddingEndpoint(path, i+1, ep); err != nil {
+			return nil, err
+		}
+		if seenEmb[ep.Name] {
+			return nil, fmt.Errorf("registry: 配置 %s 自检失败：embedding 端点名 %q 重复", path, ep.Name)
+		}
+		if _, dup := r.byEmbedding[ep.Model]; dup {
+			return nil, fmt.Errorf("registry: 配置 %s 自检失败：embedding 模型别名 %q 重复", path, ep.Model)
+		}
+		seenEmb[ep.Name] = true
+		r.embeddings = append(r.embeddings, ep)
+		epCopy := ep
+		r.byEmbedding[ep.Model] = &epCopy
 	}
 
 	// 配额共享组一致性：同组（limits_group 相同）各端点的配额声明必须逐字一致 ——
@@ -536,5 +571,48 @@ func (r *Registry) Lookup(model string) (*Endpoint, error) {
 func (r *Registry) List() []Endpoint {
 	out := make([]Endpoint, len(r.endpoints))
 	copy(out, r.endpoints)
+	return out
+}
+
+// validateEmbeddingEndpoint 校验 embedding 路由表的一行。
+func validateEmbeddingEndpoint(path string, ordinal int, ep EmbeddingEndpoint) error {
+	prefix := fmt.Sprintf("registry: 配置 %s 自检失败：第 %d 个 embedding 端点", path, ordinal)
+	for _, f := range []struct {
+		name, value string
+	}{
+		{"name", ep.Name}, {"base_url", ep.BaseURL}, {"model", ep.Model},
+		{"upstream_model", ep.UpstreamModel}, {"credential_ref", ep.CredentialRef},
+	} {
+		if f.value == "" {
+			return fmt.Errorf("%s：%s 缺失或为空（⛔ 不用默认值静默补齐）", prefix, f.name)
+		}
+	}
+	if strings.HasPrefix(ep.CredentialRef, "sk-") {
+		return fmt.Errorf("%s：credential_ref 疑似明文密钥（⛔ 只存来源引用）", prefix)
+	}
+	if !strings.Contains(ep.BaseURL, "://") {
+		return fmt.Errorf("%s：base_url %q 须形如 scheme://host[/path]", prefix, ep.BaseURL)
+	}
+	if ep.TimeoutS <= 0 {
+		return fmt.Errorf("%s：timeout_s = %v 必须为正", prefix, ep.TimeoutS)
+	}
+	return nil
+}
+
+// LookupEmbedding 按 embedding 模型别名取路由（列表外 ⇒ *ModelNotFoundError）。
+func (r *Registry) LookupEmbedding(model string) (*EmbeddingEndpoint, error) {
+	ep, ok := r.byEmbedding[model]
+	if !ok {
+		return nil, &ModelNotFoundError{Model: model}
+	}
+	out := *ep
+	return &out, nil
+}
+
+// ListEmbeddings 返回 embedding 路由表全量（确定性按 name 排序）。
+func (r *Registry) ListEmbeddings() []EmbeddingEndpoint {
+	out := make([]EmbeddingEndpoint, len(r.embeddings))
+	copy(out, r.embeddings)
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
