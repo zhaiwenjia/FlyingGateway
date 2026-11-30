@@ -167,10 +167,15 @@ type Caller struct {
 //   - Shared：全池共享一份桶（org/项目级配额池：多 key 共享一个配额的场景）；
 //   - KeyLimits：逐 key 覆盖（按池内 key 顺序对应，缺省用 PerKey —— 不同订阅档混池）。
 type CredentialRateLimit struct {
-	KeyRef    string       `json:"key_ref"`
-	PerKey    *RateLimit   `json:"per_key,omitempty"`
-	Shared    *RateLimit   `json:"shared,omitempty"`
-	KeyLimits []*RateLimit `json:"key_limits,omitempty"`
+	KeyRef string `json:"key_ref"`
+	// ConcurrencyPerKey 是**每把 key** 的在途并发上限（0 = 不限；负值 ⇒ 启动报错）。
+	// ⭐ 2026-11-30（SDD specs/002-quota-visibility）：与端点的 ConcurrencyLimit 是两层 ——
+	// 那个管「整端点/共享组」的总在途，这个管「单把 key」；多 key 各自一份、可叠加
+	//（调研：Mistral 文档「两把 key 对同一 API ⇒ 两倍额度」）。
+	ConcurrencyPerKey int64        `json:"concurrency_per_key,omitempty"`
+	PerKey            *RateLimit   `json:"per_key,omitempty"`
+	Shared            *RateLimit   `json:"shared,omitempty"`
+	KeyLimits         []*RateLimit `json:"key_limits,omitempty"`
 }
 
 // Registry 是端点注册表（统一 SDD 9.1 / 9.2）。
@@ -398,11 +403,16 @@ func Load(path string) (*Registry, error) {
 	// 上游令牌池契约配额（可选）：三层至少登记一层，各层形状与 rate_limit 同口径。
 	for i, crl := range doc.CredentialRateLimits {
 		who := fmt.Sprintf("第 %d 条 credential_rate_limits", i+1)
+		if crl.ConcurrencyPerKey < 0 {
+			return nil, fmt.Errorf("registry: 配置 %s 自检失败：credential_rate_limits 的 concurrency_per_key = %d 不得为负（0 = 不限）", path, crl.ConcurrencyPerKey)
+		}
 		if crl.KeyRef == "" {
 			return nil, fmt.Errorf("registry: 配置 %s 自检失败：%s：key_ref 缺失或为空（只存来源引用，⛔ 不存明文 key）", path, who)
 		}
-		if crl.PerKey == nil && crl.Shared == nil && len(crl.KeyLimits) == 0 {
-			return nil, fmt.Errorf("registry: 配置 %s 自检失败：%s：per_key / shared / key_limits 至少登记一层（全空 = 不限流，请省略该登记）", path, who)
+		// 2026-11-30：`concurrency_per_key` 单独登记也是合法的 —— 「只限并发、不限速率」
+		// 正是 DeepSeek 类供应商的形态（规格见 specs/002-quota-visibility）。
+		if crl.PerKey == nil && crl.Shared == nil && len(crl.KeyLimits) == 0 && crl.ConcurrencyPerKey == 0 {
+			return nil, fmt.Errorf("registry: 配置 %s 自检失败：%s：per_key / shared / key_limits / concurrency_per_key 至少登记一项（全空 = 不限，请省略该登记）", path, who)
 		}
 		for _, lvl := range []struct {
 			name string

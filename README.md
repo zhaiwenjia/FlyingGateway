@@ -217,6 +217,7 @@ OpenAI 兼容 HTTP API。注册表 `callers` 非空时，`/v1/*` 须带
 | `POST /v1/embeddings`      | OpenAI 兼容 embedding（独立 `embeddings` 路由表；`model` 填 embedding 别名） |
 | `GET /v1/models`            | 列出注册表模型别名与能力（tools / stream / vision、上下文窗口、输出上限） |
 | `GET /v1/rates`             | 下发费率快照（微元 / 1M tokens 整数单价 + 峰时倍率），供下游算请求前预扣 |
+| `GET /v1/limits`            | 下发并发口径：每端点每把 key 的并发上限 + 合计（⛔ 不含令牌本身），供下游定 worker 数 |
 | `POST /v1/cancel`           | 显式取消在途执行，请求体 `{"client_request_id": "..."}`                 |
 | `GET /health`               | 存活探针（不鉴权）                                                        |
 | `GET /health/readiness`     | 就绪探针（不鉴权）：就绪 200 / 优雅关闭中 503                              |
@@ -399,6 +400,7 @@ usage）→ `message_stop`。
 |---|---|---|
 | `GET /v1/models` | — | `{"object":"list","data":[{id, object:"model", owned_by, context_window, max_output_tokens, capabilities:{supports_tools, supports_stream, supports_vision}}]}` |
 | `GET /v1/rates` | — | `{"object":"list","snapshot_date":"…","models":[{model, input_micros_per_mtok, output_micros_per_mtok, cache_read_micros_per_mtok, peak_multiplier, context_window}]}` |
+| `GET /v1/limits` | — | `{"object":"list","endpoints":[{endpoint, model, credential_ref, endpoint_concurrency_limit, keys:[{index, concurrency_limit}]}],"total_key_concurrency":N}` |
 | `POST /v1/cancel` | `{"client_request_id": "..."}` | `{"cancelled": true\|false}` |
 | `GET /health` | — | `{"status":"ok"}` |
 
@@ -491,6 +493,10 @@ usage）→ `message_stop`。
   未登记不限流。**核算**：聚合稳态 = min(Σ 各 key 配额, shared)——10 个同规格 key = 10 份
   套餐容量，共享桶封顶取 min；选键先探后扣、桶空溢出下一槽，429 只冷却命中的 key；
   每 key 桶余量可查管理面 `GET /admin/credential-pools`。
+  ⭐ **每把 key 的并发上限**（`concurrency_per_key`，0 = 不限）：与端点级
+  `concurrency_limit` 是两层 —— 那个管「整端点/共享组」的总在途，这个管「单把 key」；
+  多 key 各自一份、可叠加（两把 key 各 2 ⇒ 同时可跑 4 个在途）。选键时满额的 key 被跳过、
+  溢出到下一把；下游可用 `GET /v1/limits` 读到这个数字来定自己的并发（如 agentd 的 worker 数）。
   ⚠️ **两域解耦**：调用方令牌（外部项目签发，只管理本系统的消费额度）与上游自有令牌
   互不相通，⛔ 调用方凭据永不发给供应商。
 - **出站协议**：优先 Responses 形（`POST {base}/responses`；Claude 走 Anthropic Messages、
