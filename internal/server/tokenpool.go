@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zhaiwenjia/FlyingGateway/internal/policy"
@@ -42,6 +43,10 @@ type tokenSlot struct {
 	mu sync.Mutex
 	// cooldownUntil 是上游 429 冷却截止时刻（此前不选该令牌）。
 	cooldownUntil time.Time
+	// inFlight 是**该 key** 当前在途的上游尝试数（SDD specs/002-quota-visibility）。
+	// ⚠️ 用原子计数而不是复用 mu：这是热路径（每次尝试选中/收口各一次），
+	// 锁会与 cooling 的 mutex 抢同一把锁，把冷却检查也拖慢。
+	inFlight atomic.Int64
 }
 
 // cooling 返回该令牌是否在冷却期（now 时刻），以及剩余冷却时长。
@@ -91,6 +96,9 @@ func (s *tokenSlot) markRateLimited(now time.Time, d time.Duration) {
 // tokenPool 是一个 credential_ref 的自有令牌池。
 type tokenPool struct {
 	slots []*tokenSlot
+	// maxPerKey 是每把 key 的在途并发上限（0 = 不限；来自 credential_rate_limits
+	// 的 concurrency_per_key）。
+	maxPerKey int64
 	// shared 是全池共享契约桶（credential_rate_limits 的 shared 层：org/项目级配额池，
 	// 多 key 共享一个配额；nil = 不限流）。
 	shared *policy.RateLimitBuckets
@@ -168,10 +176,19 @@ func (p *tokenPool) Pick(est int64, now time.Time) PickResult {
 	for i, slot := range p.slots {
 		cooling, remain := slot.cooling(now)
 		var bucketWait time.Duration
+		// 每把 key 的在途并发闸（0 = 不限）：满了就跳过该槽，交给下一把 key。
+		// ⚠️ 与速率桶一样是「溢出式均衡」：不排队等同一把 key，先看还有没有别的 key 能用。
+		if !cooling && p.maxPerKey > 0 && slot.inFlight.Load() >= p.maxPerKey {
+			cooling = true
+			remain = time.Second
+		}
 		if !cooling {
 			// 先探后扣（pay 内部 Has 全过才 Allow）：桶空的槽跳过试下一槽 ——
 			// 前槽配额扣满自动溢到后槽（fill_first 溢出式均衡，多 key 池化共识模型）。
 			if ok, retryAfter := p.pay(est, slot); ok {
+				if p.maxPerKey > 0 {
+					slot.inFlight.Add(1) // 选中即占位（由调用方 Release 归还）
+				}
 				return PickResult{Slot: i, Token: slot.token, OK: true}
 			} else {
 				bucketWait = retryAfter
@@ -199,6 +216,44 @@ func (p *tokenPool) HasAvailable(now time.Time) bool {
 		}
 	}
 	return false
+}
+
+// PoolInfo 返回该 credential_ref 的令牌数与该池的「每 key 并发上限」。
+//
+// 给 `GET /v1/limits` 用：数字必须来自**正在生效的池配置**（⛔ 另算一份）。
+// 池尚未建立时尝试建一次（与首个请求同路径）；建不起来（凭据缺失）⇒ size=0。
+func (m *poolManager) PoolInfo(credentialRef string) (size int, perKey int64) {
+	m.mu.Lock()
+	p, ok := m.pools[credentialRef]
+	m.mu.Unlock()
+	if !ok {
+		built, err := m.PoolFor(credentialRef)
+		if err != nil {
+			return 0, 0
+		}
+		p = built
+	}
+	return len(p.slots), p.maxPerKey
+}
+
+// Release 归还某槽的并发位（本尝试收口时调用；幂等：计数不会减成负数）。
+//
+// ⚠️ 为什么允许重复调用：调用方用 defer 保证恰好一次，但 panic/提前返回路径
+// 上多调一次的代价必须为零 —— 计数变负会让 `inFlight >= maxPerKey` 永远为假，
+// 等于把「每 key 并发上限」静默关掉（正是「死代码/静默失效」家族）。
+func (p *tokenPool) Release(slot int) {
+	if p.maxPerKey <= 0 || slot < 0 || slot >= len(p.slots) {
+		return
+	}
+	for {
+		cur := p.slots[slot].inFlight.Load()
+		if cur <= 0 {
+			return // 已经归零：重复释放，直接忽略
+		}
+		if p.slots[slot].inFlight.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
 }
 
 // MarkRateLimited 记某槽被上游限流（Retry-After 冷却）。
@@ -238,6 +293,10 @@ type poolLimits struct {
 	shared *policy.RateLimitBuckets
 	// keyLimits 是逐 key 覆盖模板（按池内 key 顺序；nil 项用 perKey）。
 	keyLimits []*rlSpec
+	// perKeyConcurrency 是**每把 key** 的在途并发上限（0 = 不限）。
+	// ⚠️ 与端点级 concurrency_limit 是两层：那个是「整端点/共享组」的总闸，
+	// 这个是「单把 key」的闸 —— 多 key 各自一份、可叠加。
+	perKeyConcurrency int64
 
 	// ref 是 credential_ref 名（共享键拼装用）；store 非 nil ⇒ 共享模式。
 	ref          string
@@ -335,6 +394,7 @@ func (m *poolManager) PoolFor(credentialRef string) (*tokenPool, error) {
 	p := &tokenPool{slots: make([]*tokenSlot, 0, len(tokens))}
 	if lim != nil {
 		p.shared = lim.shared
+		p.maxPerKey = lim.perKeyConcurrency
 	}
 	for i, tok := range tokens {
 		slot := &tokenSlot{token: tok, store: m.store, onShareError: m.onShareError,

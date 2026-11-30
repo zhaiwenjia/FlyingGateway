@@ -624,3 +624,24 @@ func TestLoadCredentialRateLimits(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadCredentialPerKeyConcurrency 断言 `concurrency_per_key` 的解析与校验
+// （SDD specs/002-quota-visibility AC-5）：0 = 不限，负值 = 配置错误（⛔ 不静默当 0）。
+func TestLoadCredentialPerKeyConcurrency(t *testing.T) {
+	okRaw := `{"strategy": "priority", "endpoints": [` + epJSON("a", "") + `],
+      "credential_rate_limits": [{"key_ref": "OPENAI_API_KEY", "concurrency_per_key": 2}]}`
+	reg, err := Load(writeConfig(t, okRaw))
+	if err != nil {
+		t.Fatalf("合法 concurrency_per_key 不应报错: %v", err)
+	}
+	if got := reg.CredentialRateLimits[0].ConcurrencyPerKey; got != 2 {
+		t.Fatalf("解析失真：want 2 got %d", got)
+	}
+
+	// 反向锁：负值必须报错（静默当 0 会把「每 key 并发闸」关掉，且没人会发现）。
+	badRaw := `{"strategy": "priority", "endpoints": [` + epJSON("a", "") + `],
+      "credential_rate_limits": [{"key_ref": "OPENAI_API_KEY", "concurrency_per_key": -1}]}`
+	if _, err := Load(writeConfig(t, badRaw)); err == nil {
+		t.Fatal("concurrency_per_key 为负应报错")
+	}
+}

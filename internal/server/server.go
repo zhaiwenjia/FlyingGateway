@@ -263,7 +263,12 @@ func New(opts Options) (*Server, error) {
 		if strings.TrimSpace(os.Getenv(crl.KeyRef)) == "" {
 			return nil, fmt.Errorf("server: credential_rate_limits 的 key_ref %q 未在环境变量中取到值（⛔ 不静默忽略登记）", crl.KeyRef)
 		}
-		pl := &poolLimits{ref: crl.KeyRef, store: opts.Share, onShareError: onShareError}
+		pl := &poolLimits{
+			ref:               crl.KeyRef,
+			store:             opts.Share,
+			onShareError:      onShareError,
+			perKeyConcurrency: crl.ConcurrencyPerKey,
+		}
 		if crl.PerKey != nil {
 			pl.perKey = &rlSpec{tpm: crl.PerKey.TPM, rpm: crl.PerKey.RPM, burstS: crl.PerKey.BurstS}
 		}
@@ -315,6 +320,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/models", s.callers.wrap(s.handleModels))
 	// 费率下发（2026-11-30）：下游据此算「预扣最坏情况」。只读、与计价同源。
 	mux.HandleFunc("GET /v1/rates", s.callers.wrap(s.handleRates))
+	// 上游并发口径（SDD specs/002-quota-visibility）：下游按它定 worker 数。
+	mux.HandleFunc("GET /v1/limits", s.callers.wrap(s.handleLimits))
 	mux.HandleFunc("POST /v1/cancel", s.callers.wrap(s.handleCancel))
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /health/readiness", s.handleReadiness)

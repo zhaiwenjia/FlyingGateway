@@ -306,6 +306,19 @@ type upstreamAuth struct {
 	headers map[string]string
 	// onRateLimited 在上游回 429 时被调（Retry-After 已解析；0 = 上游未给）。
 	onRateLimited func(retryAfter time.Duration)
+	// onDone 归还「每把 key 的在途并发位」（SDD specs/002-quota-visibility）。
+	// ⚠️ 必须**恰好一次**：由 `release` 包 `sync.Once`，调用方用 defer 即可 ——
+	// 重复归还会把计数减负，`inFlight >= maxPerKey` 永远为假 ⇒ 并发上限被静默关掉。
+	onDone   func()
+	doneOnce sync.Once
+}
+
+// release 归还并发位（幂等；未配置每 key 并发时是空操作）。
+func (a *upstreamAuth) release() {
+	if a == nil || a.onDone == nil {
+		return
+	}
+	a.doneOnce.Do(a.onDone)
 }
 
 // authTransport 是出站请求的鉴权头注入点：凭据值（网关自有令牌，⛔ 与调用方 key 解耦）
@@ -427,6 +440,7 @@ func buildUpstreamAuth(pools *poolManager, ad adapter.Adapter, credentialRef str
 			}
 			pool.MarkRateLimited(slot, retryAfter)
 		},
+		onDone: func() { pool.Release(slot) },
 	}
 	return payload, 0, nil
 }
@@ -877,6 +891,10 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 	// 自有令牌选择 + 凭据注入（8.4 三种形态按 provider 分派；⛔ 不透传调用方凭据 ——
 	// 调用方 API key 与自有令牌解耦，上游头永远是池内令牌）。
 	payload, waitHint, authDetail := buildUpstreamAuth(s.pools, ad, res.CredentialRef, est, s.maxTokenWait)
+	if authDetail == nil && payload != nil {
+		// 本尝试收口（含流式全程）才归还该 key 的并发位 —— 与端点级并发位同口径。
+		defer payload.release()
+	}
 	if authDetail != nil {
 		h.setRetryAfterHint(waitHint) // token_pool_exhausted 的 Retry-After = 最短等待
 		s.observeExec(ep, req, nil, resultForDetail(authDetail))
