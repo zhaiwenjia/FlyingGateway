@@ -26,6 +26,11 @@ import (
 // 并把它们的 credential_ref 依次换成 refs。
 // 不手写 JSON：手写会把「加载器认哪些字段」变成测试的假设，真配置一改就失效。
 func loadEndpointRegistry(t *testing.T, refs []string) *registry.Registry {
+	return loadEndpointRegistryCaps(t, refs, nil)
+}
+
+// loadEndpointRegistryCaps 额外可设每个端点的 concurrency_limit（nil 项不改原配置）。
+func loadEndpointRegistryCaps(t *testing.T, refs []string, caps []int64) *registry.Registry {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "config", "gateway.json"))
 	if err != nil {
@@ -43,6 +48,9 @@ func loadEndpointRegistry(t *testing.T, refs []string) *registry.Registry {
 	for i, ref := range refs {
 		ep, _ := eps[i].(map[string]any)
 		ep["credential_ref"] = ref
+		if i < len(caps) {
+			ep["concurrency_limit"] = caps[i]
+		}
 		chosen = append(chosen, ep)
 	}
 	doc["endpoints"] = chosen
@@ -69,9 +77,11 @@ func loadEndpointRegistry(t *testing.T, refs []string) *registry.Registry {
 type limitsBody struct {
 	Object string `json:"object"`
 	Models []struct {
-		Model            string `json:"model"`
-		ConcurrencyLimit int64  `json:"concurrency_limit"`
-		Pools            []struct {
+		Model               string `json:"model"`
+		EndpointConcurrency int64  `json:"endpoint_concurrency_limit"`
+		KeyConcurrency      int64  `json:"key_concurrency_total"`
+		ConcurrencyLimit    int64  `json:"concurrency_limit"`
+		Pools               []struct {
 			CredentialRef  string `json:"credential_ref"`
 			KeyConcurrency int64  `json:"key_concurrency_total"`
 			Keys           []struct {
@@ -176,8 +186,13 @@ func TestHandleLimitsUnconfiguredIsZero(t *testing.T) {
 	if len(got.Models) != 1 || len(got.Models[0].Pools) != 1 {
 		t.Fatalf("应下发 1 个模型 1 个池：%+v", got)
 	}
-	if got.Models[0].ConcurrencyLimit != 0 {
-		t.Fatalf("未配置应下发 0（未知/不限），实得 %d", got.Models[0].ConcurrencyLimit)
+	// 令牌池未配每 key 上限 ⇒ 唯一生效的是端点总闸（取它，而不是 0）。
+	if got.Models[0].KeyConcurrency != 0 {
+		t.Fatalf("令牌池未配置应为 0，实得 %d", got.Models[0].KeyConcurrency)
+	}
+	if got.Models[0].ConcurrencyLimit != got.Models[0].EndpointConcurrency {
+		t.Fatalf("只有端点总闸时生效值应等于它：endpoint=%d limit=%d",
+			got.Models[0].EndpointConcurrency, got.Models[0].ConcurrencyLimit)
 	}
 	if got.Models[0].Pools[0].Keys[0].Concurrency != 0 {
 		t.Fatalf("每 key 上限应为 0，实得 %d", got.Models[0].Pools[0].Keys[0].Concurrency)
@@ -191,5 +206,50 @@ func TestHandleLimitsNilRegistry(t *testing.T) {
 	s.handleLimits(rec, httptest.NewRequest(http.MethodGet, "/v1/limits", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("配置未装载时应 200 + 空列表，实得 %d", rec.Code)
+	}
+}
+
+func TestHandleLimitsTakesMinOfEndpointAndPool(t *testing.T) {
+	// ⭐ 老宅 2026-11-30 订正：生效上限 = min(模型/端点总闸, 令牌池每 key 之和)，
+	// 因为两道闸在网关里是**同时**强制的 —— 取大等于给下游一个跑不到的数字。
+	const ref = "TEST_LIMITS_MIN_KEY"
+	t.Setenv(ref, "tok-M1,tok-M2,tok-M3") // 3 把 key
+	s := &Server{
+		pools: newPoolManager(0, 0, time.Second, map[string]*poolLimits{
+			ref: {perKeyConcurrency: 4}, // 池侧 3×4 = 12
+		}, nil, nil),
+	}
+	s.cfg.Store(&gatewayCfg{reg: loadEndpointRegistryCaps(t, []string{ref}, []int64{8})})
+
+	rec := httptest.NewRecorder()
+	s.handleLimits(rec, httptest.NewRequest(http.MethodGet, "/v1/limits", nil))
+	got := decodeLimits(t, rec)
+	m := got.Models[0]
+	if m.EndpointConcurrency != 8 {
+		t.Fatalf("端点总闸应为 8，实得 %d", m.EndpointConcurrency)
+	}
+	if m.KeyConcurrency != 12 {
+		t.Fatalf("令牌池之和应为 12，实得 %d", m.KeyConcurrency)
+	}
+	if m.ConcurrencyLimit != 8 {
+		t.Fatalf("两道闸取小 ⇒ 8（池 12 被端点 8 封顶），实得 %d", m.ConcurrencyLimit)
+	}
+}
+
+func TestHandleLimitsPoolSmallerThanEndpoint(t *testing.T) {
+	const ref = "TEST_LIMITS_MIN_KEY2"
+	t.Setenv(ref, "tok-N1") // 1 把 key × 2 = 2 < 端点 8
+	s := &Server{
+		pools: newPoolManager(0, 0, time.Second, map[string]*poolLimits{
+			ref: {perKeyConcurrency: 2},
+		}, nil, nil),
+	}
+	s.cfg.Store(&gatewayCfg{reg: loadEndpointRegistryCaps(t, []string{ref}, []int64{8})})
+
+	rec := httptest.NewRecorder()
+	s.handleLimits(rec, httptest.NewRequest(http.MethodGet, "/v1/limits", nil))
+	got := decodeLimits(t, rec)
+	if got.Models[0].ConcurrencyLimit != 2 {
+		t.Fatalf("池侧更小 ⇒ 2，实得 %d", got.Models[0].ConcurrencyLimit)
 	}
 }

@@ -48,8 +48,15 @@ type limitPool struct {
 // ⇒ 下发「每个模型自己的上限」，由下游按它在用的模型取那一行。
 type limitModel struct {
 	Model string `json:"model"`
-	// ConcurrencyLimit 是该模型所有令牌池的 key 上限之和（同一模型内可叠加）；
-	// 0 = 未配置/未知（下游应回落本机配置，⛔ 别当成「不能并发」）。
+	// EndpointConcurrency 是该模型各端点的在途总闸（同一模型多端点取**最小值**；
+	// 0 = 端点未配）。
+	EndpointConcurrency int64 `json:"endpoint_concurrency_limit"`
+	// KeyConcurrency 是该模型所有令牌池的每 key 上限之和（同一模型内可叠加）。
+	KeyConcurrency int64 `json:"key_concurrency_total"`
+	// ConcurrencyLimit 是**实际生效**的上限 = min(端点总闸, 令牌池之和)
+	// （0 值表示该侧不限，取另一侧；两侧都 0 ⇒ 0 = 未知/不限）。
+	// ⭐ 为什么取 min（老宅 2026-11-30 订正）：网关对这两道闸是**同时**强制的，
+	// 真实能同时在途的上限必然是两者较小者；取大等于告诉下游一个跑不到的数字。
 	ConcurrencyLimit int64       `json:"concurrency_limit"`
 	Pools            []limitPool `json:"pools"`
 }
@@ -67,6 +74,8 @@ func (s *Server) handleLimits(w http.ResponseWriter, _ *http.Request) {
 		// 先按模型分桶（保序：按注册表顺序首次出现的模型），再按 credential_ref 归并。
 		index := map[string]int{}
 		seenPool := map[string]map[string]bool{}
+		endpointCap := map[string]int64{}
+		hasEndpointCap := map[string]bool{}
 		for _, ep := range cfg.reg.List() {
 			key := ep.Model
 			if key == "" {
@@ -81,6 +90,14 @@ func (s *Server) handleLimits(w http.ResponseWriter, _ *http.Request) {
 				pos = len(models) - 1
 				index[key] = pos
 				seenPool[key] = map[string]bool{}
+			}
+			// 同一模型的多个端点：在途总闸取**最小值**（保守；同模型多端点通常是
+			// 同容量备份，取 min 不会把两个端点当成可叠加容量）。
+			if ep.ConcurrencyLimit > 0 {
+				if !hasEndpointCap[key] || ep.ConcurrencyLimit < endpointCap[key] {
+					endpointCap[key] = ep.ConcurrencyLimit
+				}
+				hasEndpointCap[key] = true
 			}
 			if ep.CredentialRef == "" || seenPool[key][ep.CredentialRef] {
 				continue
@@ -98,7 +115,21 @@ func (s *Server) handleLimits(w http.ResponseWriter, _ *http.Request) {
 				}
 			}
 			models[pos].Pools = append(models[pos].Pools, pool)
-			models[pos].ConcurrencyLimit += pool.KeyConcurrency
+			models[pos].KeyConcurrency += pool.KeyConcurrency
+		}
+		// ⚠️ 这一段必须在 if 块**内**：endpointCap/hasEndpointCap 是块内变量。
+		for i := range models {
+			m := &models[i]
+			m.EndpointConcurrency = endpointCap[m.Model]
+			// 两道闸同时生效 ⇒ 取较小者；某侧为 0（未配置/不限）则取另一侧。
+			switch {
+			case m.EndpointConcurrency > 0 && m.KeyConcurrency > 0:
+				m.ConcurrencyLimit = min(m.EndpointConcurrency, m.KeyConcurrency)
+			case m.EndpointConcurrency > 0:
+				m.ConcurrencyLimit = m.EndpointConcurrency
+			default:
+				m.ConcurrencyLimit = m.KeyConcurrency
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
