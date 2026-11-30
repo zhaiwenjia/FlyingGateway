@@ -311,6 +311,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/chat/completions", s.callers.wrap(s.handleChatCompletions))
 	mux.HandleFunc("POST /v1/responses", s.callers.wrap(s.handleResponses))
 	mux.HandleFunc("POST /v1/messages", s.callers.wrap(s.handleMessages))
+	mux.HandleFunc("POST /v1/embeddings", s.callers.wrap(s.handleEmbeddings))
 	mux.HandleFunc("GET /v1/models", s.callers.wrap(s.handleModels))
 	// 费率下发（2026-11-30）：下游据此算「预扣最坏情况」。只读、与计价同源。
 	mux.HandleFunc("GET /v1/rates", s.callers.wrap(s.handleRates))
