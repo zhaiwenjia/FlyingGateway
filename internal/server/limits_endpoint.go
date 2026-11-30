@@ -31,49 +31,78 @@ type limitKey struct {
 	Concurrency int64 `json:"concurrency_limit"`
 }
 
-// limitEndpoint 是一个端点的配额视图。
-type limitEndpoint struct {
-	Endpoint string `json:"endpoint"`
-	Model    string `json:"model"`
+// limitPool 是**同一个模型**下的一个令牌池视图（按 credential_ref 归并）。
+type limitPool struct {
 	// CredentialRef 是凭据来源名（环境变量名），不是凭据本身。
-	CredentialRef string `json:"credential_ref"`
-	// EndpointConcurrency 是端点/共享组级的在途总闸（0 = 不限）。
-	EndpointConcurrency int64      `json:"endpoint_concurrency_limit"`
-	Keys                []limitKey `json:"keys"`
+	CredentialRef string     `json:"credential_ref"`
+	Keys          []limitKey `json:"keys"`
+	// KeyConcurrency 是该池各 key 上限之和（0 = 该池未配并发上限）。
+	KeyConcurrency int64 `json:"key_concurrency_total"`
 }
 
-// handleLimits 下发全量端点的并发口径（`GET /v1/limits`）。
+// limitModel 是**一个模型**的并发口径。
+//
+// ⚠️ 为什么按模型分组、而不是给一个全局合计（老宅 2026-11-30 订正）：
+// 「同一个模型的令牌池」才能互相顶替 —— 不同模型的 key 不能拿去跑别的模型，
+// 把它们相加会给出一个**永远用不上**的大数字 ⇒ agentd 按它开 worker 只会撞 429。
+// ⇒ 下发「每个模型自己的上限」，由下游按它在用的模型取那一行。
+type limitModel struct {
+	Model string `json:"model"`
+	// ConcurrencyLimit 是该模型所有令牌池的 key 上限之和（同一模型内可叠加）；
+	// 0 = 未配置/未知（下游应回落本机配置，⛔ 别当成「不能并发」）。
+	ConcurrencyLimit int64       `json:"concurrency_limit"`
+	Pools            []limitPool `json:"pools"`
+}
+
+// handleLimits 下发**按模型分组**的并发口径（`GET /v1/limits`）。
 //
 // ⚠️ 与 `handleRates` 同款：配置未装载时回 200 + 空列表（agentd 会据此回落本机
 // 配置），⛔ 不能 500、更不能解引用 nil 崩掉（下游在启动竞态里就会来探测）。
+// ⚠️ 同一模型下若两个端点共用同一个 credential_ref，只算**一次**（否则同一池被
+// 重复计入，上限虚高）。
 func (s *Server) handleLimits(w http.ResponseWriter, _ *http.Request) {
-	endpoints := make([]limitEndpoint, 0)
-	var total int64
+	models := make([]limitModel, 0)
 	cfg := s.cfg.Load()
-	if cfg != nil && cfg.reg != nil {
+	if cfg != nil && cfg.reg != nil && s.pools != nil {
+		// 先按模型分桶（保序：按注册表顺序首次出现的模型），再按 credential_ref 归并。
+		index := map[string]int{}
+		seenPool := map[string]map[string]bool{}
 		for _, ep := range cfg.reg.List() {
-			item := limitEndpoint{
-				Endpoint:            ep.Name,
-				Model:               ep.Model,
-				CredentialRef:       ep.CredentialRef,
-				EndpointConcurrency: ep.ConcurrencyLimit,
+			key := ep.Model
+			if key == "" {
+				key = ep.Name
 			}
-			if ep.CredentialRef != "" && s.pools != nil {
-				size, perKey := s.pools.PoolInfo(ep.CredentialRef)
-				item.Keys = make([]limitKey, 0, size)
-				for i := 0; i < size; i++ {
-					item.Keys = append(item.Keys, limitKey{Index: i, Concurrency: perKey})
-					if perKey > 0 {
-						total += perKey
-					}
+			pos, ok := index[key]
+			if !ok {
+				models = append(models, limitModel{
+					Model: key,
+					Pools: make([]limitPool, 0, 1),
+				})
+				pos = len(models) - 1
+				index[key] = pos
+				seenPool[key] = map[string]bool{}
+			}
+			if ep.CredentialRef == "" || seenPool[key][ep.CredentialRef] {
+				continue
+			}
+			seenPool[key][ep.CredentialRef] = true
+			size, perKey := s.pools.PoolInfo(ep.CredentialRef)
+			pool := limitPool{
+				CredentialRef: ep.CredentialRef,
+				Keys:          make([]limitKey, 0, size),
+			}
+			for i := 0; i < size; i++ {
+				pool.Keys = append(pool.Keys, limitKey{Index: i, Concurrency: perKey})
+				if perKey > 0 {
+					pool.KeyConcurrency += perKey
 				}
 			}
-			endpoints = append(endpoints, item)
+			models[pos].Pools = append(models[pos].Pools, pool)
+			models[pos].ConcurrencyLimit += pool.KeyConcurrency
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"object":                "list",
-		"endpoints":             endpoints,
-		"total_key_concurrency": total,
+		"object": "list",
+		"models": models,
 	})
 }
