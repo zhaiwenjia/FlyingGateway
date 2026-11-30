@@ -651,6 +651,101 @@ func TestModelsEndpointMatchesRegistry(t *testing.T) {
 	}
 }
 
+// TestModelsAuthenticatedContract 断言「带凭据的目录契约」（统一 SDD 2.3 / 9.1）：
+//  1. 注册表 callers 非空时，带有效 key 的 GET /v1/models 返回 200 与完整目录；
+//  2. 目录字段齐备（id/object/owned_by/context_window/max_output_tokens/
+//     capabilities{tools,stream,vision}），且能力三键是**布尔**不是 null；
+//  3. 取两次**逐字相同**（目录是只读视图，不随请求漂移）；
+//  4. 全程**零上游调用**（目录由注册表生成，⛔ 不是探测上游得来的）。
+//
+// ⚠️ 为什么需要这一条（既有测试的缝隙）：
+//   - `TestModelsEndpointMatchesRegistry` 跑在**开放模式**（callers 为空）⇒ 它证明
+//     的是「目录与注册表一致」，证明不了「鉴权通过后仍能拿到目录」；
+//   - `caller_test.go` 证明的是「无凭据 / 错 key ⇒ 401」；
+//   - 两条合起来仍**没有**任何一条断言「带凭据的目录请求不打上游」——
+//     而那正是客户端自动发现模型（NGAS `/v1/models` 带 Bearer）依赖的契约：
+//     若实现某天改成「按上游探测生成目录」，401 测试仍绿、目录测试仍绿，
+//     但每轮发现都会打一次上游（成本与可用性双双变差）。
+func TestModelsAuthenticatedContract(t *testing.T) {
+	e := newEnv(t, func(base string) []epSpec { return []epSpec{primaryEP(base)} }, nil, nil, map[string]any{
+		"callers": []map[string]any{
+			callersWire("harness", "ck-models", time.Now().Add(time.Hour),
+				[]string{"gpt-4o-mini"}, []string{"primary"}, 0, nil),
+		},
+	})
+
+	fetch := func() (int, map[string]any) {
+		req, err := http.NewRequest(http.MethodGet, e.http.URL+"/v1/models", nil)
+		if err != nil {
+			t.Fatalf("构造请求失败: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer ck-models")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /v1/models 失败: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			return resp.StatusCode, nil
+		}
+		return resp.StatusCode, readBody(t, resp)
+	}
+
+	status, first := fetch()
+	if status != http.StatusOK {
+		t.Fatalf("带凭据 GET /v1/models = %d，期望 200", status)
+	}
+	data, _ := first["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("data 长度 = %d，期望 1（注册表唯一端点）", len(data))
+	}
+	item, _ := data[0].(map[string]any)
+	for _, key := range []string{
+		"id", "object", "owned_by", "context_window", "max_output_tokens", "capabilities",
+	} {
+		if _, ok := item[key]; !ok {
+			t.Fatalf("目录项缺字段 %q（客户端自动发现依赖它）", key)
+		}
+	}
+	// 值必须来自注册表（不是恒为 0 / 空串的占位）：否则「字段在」这件事
+	// 本身是恒真的，断言测不到任何实现差异。
+	want := map[string]any{
+		"id":                "gpt-4o-mini",
+		"object":            "model",
+		"owned_by":          "openai",
+		"context_window":    float64(128000),
+		"max_output_tokens": float64(4096),
+	}
+	for k, v := range want {
+		if item[k] != v {
+			t.Errorf("目录项 %s = %v，期望注册表值 %v", k, item[k], v)
+		}
+	}
+	caps, ok := item["capabilities"].(map[string]any)
+	if !ok {
+		t.Fatalf("capabilities 不是对象: %T", item["capabilities"])
+	}
+	for _, key := range []string{"tools", "stream", "vision"} {
+		if _, ok := caps[key].(bool); !ok {
+			t.Errorf("capabilities.%s 不是布尔（实得 %T）—— 客户端无法区分「不支持」与「没报」",
+				key, caps[key])
+		}
+	}
+
+	// 第二次取回：逐字一致（只读目录，不受请求时序影响）。
+	raw1, _ := json.Marshal(first)
+	_, second := fetch()
+	raw2, _ := json.Marshal(second)
+	if string(raw1) != string(raw2) {
+		t.Errorf("两次 /v1/models 结果不一致：\n第一次 %s\n第二次 %s", raw1, raw2)
+	}
+
+	// 零上游调用：目录来自注册表，⛔ 不是探测上游。
+	if n, _, _, _ := e.up.stats(); n != 0 {
+		t.Errorf("上游调用数 = %d，期望 0（/v1/models 是注册表视图）", n)
+	}
+}
+
 // TestModelNotFoundReturns404 断言列表外模型 ⇒ 404 model_not_found 且上游调用 0
 // （统一 SDD 9.1：⛔ 不透传任意模型名）。
 func TestModelNotFoundReturns404(t *testing.T) {

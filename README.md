@@ -216,6 +216,7 @@ OpenAI 兼容 HTTP API。注册表 `callers` 非空时，`/v1/*` 须带
 | `POST /v1/messages`        | Anthropic Messages 兼容入口（Anthropic SDK / Claude Code 类客户端可直连；同一转发管线） |
 | `POST /v1/embeddings`      | OpenAI 兼容 embedding（独立 `embeddings` 路由表；`model` 填 embedding 别名） |
 | `GET /v1/models`            | 列出注册表模型别名与能力（tools / stream / vision、上下文窗口、输出上限） |
+| `GET /v1/rates`             | 下发费率快照（微元 / 1M tokens 整数单价 + 峰时倍率），供下游算请求前预扣 |
 | `POST /v1/cancel`           | 显式取消在途执行，请求体 `{"client_request_id": "..."}`                 |
 | `GET /health`               | 存活探针（不鉴权）                                                        |
 | `GET /health/readiness`     | 就绪探针（不鉴权）：就绪 200 / 优雅关闭中 503                              |
@@ -397,6 +398,7 @@ usage）→ `message_stop`。
 | 端点 | 输入 | 输出 |
 |---|---|---|
 | `GET /v1/models` | — | `{"object":"list","data":[{id, object:"model", owned_by, context_window, max_output_tokens, capabilities:{supports_tools, supports_stream, supports_vision}}]}` |
+| `GET /v1/rates` | — | `{"object":"list","snapshot_date":"…","models":[{model, input_micros_per_mtok, output_micros_per_mtok, cache_read_micros_per_mtok, peak_multiplier, context_window}]}` |
 | `POST /v1/cancel` | `{"client_request_id": "..."}` | `{"cancelled": true\|false}` |
 | `GET /health` | — | `{"status":"ok"}` |
 
