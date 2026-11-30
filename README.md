@@ -400,7 +400,7 @@ usage）→ `message_stop`。
 |---|---|---|
 | `GET /v1/models` | — | `{"object":"list","data":[{id, object:"model", owned_by, context_window, max_output_tokens, capabilities:{supports_tools, supports_stream, supports_vision}}]}` |
 | `GET /v1/rates` | — | `{"object":"list","snapshot_date":"…","models":[{model, input_micros_per_mtok, output_micros_per_mtok, cache_read_micros_per_mtok, peak_multiplier, context_window}]}` |
-| `GET /v1/limits` | — | `{"object":"list","models":[{model, concurrency_limit, pools:[{credential_ref, key_concurrency_total, keys:[{index, concurrency_limit}]}]}]}` |
+| `GET /v1/limits` | — | `{"object":"list","models":[{model, endpoint_concurrency_limit, key_concurrency_total, concurrency_limit, pools:[{credential_ref, key_concurrency_total, keys:[{index, concurrency_limit}]}]}]}`（`concurrency_limit` = 两道闸取小） |
 | `POST /v1/cancel` | `{"client_request_id": "..."}` | `{"cancelled": true\|false}` |
 | `GET /health` | — | `{"status":"ok"}` |
 
@@ -499,6 +499,9 @@ usage）→ `message_stop`。
   溢出到下一把；下游可用 `GET /v1/limits` 读到这个数字来定自己的并发（如 agentd 的 worker 数）。
   ⚠️ **只按模型叠加**：不同模型的 key 不能互相顶替，端点因此按模型分组下发，
   ⛔ 不提供跨模型的全局合计（那会给出永远用不上、只会撞 429 的数字）。
+  ⚠️ **生效上限取小**：`concurrency_limit = min(端点总闸, 令牌池每 key 之和)`——
+  这两道闸在网关里是**同时**强制的，取大等于给下游一个跑不到的数字（某侧为 0 表示
+  该侧不限，取另一侧；两侧都 0 才是 0 = 未知）。
   ⚠️ **两域解耦**：调用方令牌（外部项目签发，只管理本系统的消费额度）与上游自有令牌
   互不相通，⛔ 调用方凭据永不发给供应商。
 - **出站协议**：优先 Responses 形（`POST {base}/responses`；Claude 走 Anthropic Messages、
