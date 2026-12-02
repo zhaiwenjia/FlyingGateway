@@ -57,6 +57,7 @@ type options struct {
 	adminListenAddr string
 	allowLoopback   bool
 	allowOpen       bool
+	drainGrace      time.Duration
 	pprofListen     string
 
 	// 数据面 TLS（2026-11-29，SDD 20261129-secure-transport §3.2）：
@@ -151,6 +152,7 @@ func parseFlags(args []string) (*options, error) {
 	fs.BoolVar(&opts.allowLoopback, "L", false, "同 --allow-loopback")
 	fs.BoolVar(&opts.allowOpen, "allow-open", false, "允许「非环回 + callers 为空」的无鉴权开放网关（R15；默认拒绝）")
 
+	fs.DurationVar(&opts.drainGrace, "drain-grace", 10*time.Second, "停机排空窗口：摘流量后等待在途请求收口的最长时间（R19）")
 	fs.StringVar(&opts.pprofListen, "pprof-listen", "", "pprof 排障端点监听地址（默认关闭；只绑环回 IP，⛔ 不绑公网）")
 	fs.StringVar(&opts.pprofListen, "p", "", "同 --pprof-listen")
 
@@ -359,7 +361,9 @@ func run(args []string, stdout io.Writer) int {
 		}
 		dataTLS = cfg
 	}
-	dataSrv := &http.Server{Addr: opts.listenAddr, Handler: srv.Handler(), TLSConfig: dataTLS}
+	// ⭐ R19：超时统一由 server.NewHTTPServer 给（ReadHeaderTimeout / IdleTimeout；
+	// ⛔ 不设 WriteTimeout —— SSE 长回答会被掐断）。
+	dataSrv := server.NewHTTPServer(opts.listenAddr, srv.Handler(), dataTLS)
 	dataErr := make(chan error, 1)
 	go func() {
 		logger.Info("数据面启动", "addr", opts.listenAddr, "tls", tlsOn,
@@ -395,7 +399,7 @@ func run(args []string, stdout io.Writer) int {
 			_ = dataSrv.Close()
 			return 1
 		}
-		adminSrv = &http.Server{Addr: opts.adminListenAddr, Handler: adminHandler}
+		adminSrv = server.NewHTTPServer(opts.adminListenAddr, adminHandler, nil)
 		go func() {
 			logger.Info("管理面启动", "addr", opts.adminListenAddr)
 			if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -451,7 +455,20 @@ func run(args []string, stdout io.Writer) int {
 	case s := <-sig:
 		logger.Info("收到退出信号，优雅关闭", "signal", s.String())
 	}
-	srv.Shutdown()
+	// ⭐ R19：先摘流量（readiness 503），再给在途请求 drain_grace 收口；超时才取消。
+	srv.BeginDrain()
+	drainGrace := opts.drainGrace
+	if drainGrace <= 0 {
+		drainGrace = 10 * time.Second
+	}
+	deadline := time.Now().Add(drainGrace)
+	for srv.InFlight() > 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := srv.InFlight(); n > 0 {
+		logger.Warn("排空超时，强制取消在途请求", "in_flight", n, "grace", drainGrace.String())
+	}
+	srv.CancelAll()
 	if adminSrv != nil {
 		_ = adminSrv.Close()
 	}
