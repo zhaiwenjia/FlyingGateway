@@ -56,6 +56,7 @@ type options struct {
 
 	adminListenAddr string
 	allowLoopback   bool
+	allowOpen       bool
 	pprofListen     string
 
 	// 数据面 TLS（2026-11-29，SDD 20261129-secure-transport §3.2）：
@@ -148,6 +149,7 @@ func parseFlags(args []string) (*options, error) {
 	fs.StringVar(&opts.adminListenAddr, "a", "", "同 --admin-listen")
 	fs.BoolVar(&opts.allowLoopback, "allow-loopback", false, "出网校验放行环回地址（本地 Ollama 等，统一 SDD 8.2）")
 	fs.BoolVar(&opts.allowLoopback, "L", false, "同 --allow-loopback")
+	fs.BoolVar(&opts.allowOpen, "allow-open", false, "允许「非环回 + callers 为空」的无鉴权开放网关（R15；默认拒绝）")
 
 	fs.StringVar(&opts.pprofListen, "pprof-listen", "", "pprof 排障端点监听地址（默认关闭；只绑环回 IP，⛔ 不绑公网）")
 	fs.StringVar(&opts.pprofListen, "p", "", "同 --pprof-listen")
@@ -328,6 +330,12 @@ func run(args []string, stdout io.Writer) int {
 	// 且环回流量不出内核；边界放在「环回 vs 非环回」。
 	tlsOn := opts.tlsCert != "" || opts.tlsKey != ""
 	if err := server.ValidateDataAddr(opts.listenAddr, tlsOn); err != nil {
+		logger.Error("数据面拒绝启动", "err", err)
+		return 1
+	}
+	// ⭐ R15（2026-12-02）：TLS 只证明传输加密，不回答「你是谁」。callers 为空
+	// 且绑非环回时，任何能连到该端口的进程都能直接烧上游额度 ⇒ 默认拒绝启动。
+	if err := server.ValidateAuthPosture(opts.listenAddr, len(reg.Callers), opts.allowOpen); err != nil {
 		logger.Error("数据面拒绝启动", "err", err)
 		return 1
 	}

@@ -171,6 +171,7 @@ go run ./cmd/gateway -config config/gateway.example.json -rates config/rates.jso
 三个路径参数都有默认值（`config/gateway.example.json` / `config/rates.json` / `:8080`），
 在仓库根目录下 `./bin/gateway` 一条命令即可起；启动日志走 stderr，`{"status":"ok"}` 出现即就绪。
 ⚠️ `-listen` 默认 `:8080` 是**全接口**监听，对外部署时显式给内网 IP（如示例的 `127.0.0.1:8080`）。
+⚠️ **2026-12-02 起**：`callers` 为空且监听非环回 ⇒ **拒绝启动**（R15：无鉴权开放网关，任何能连到该端口的人都能烧上游额度）。本机单机调试用 `-listen 127.0.0.1:8080`；确实要开放且无调用方登记时，显式加 `--allow-open` 承认风险。
 
 可选开关（全表见「七、运行参数」）：
 
@@ -580,6 +581,7 @@ usage）→ `message_stop`。
 | `--listen`                   | `-l` | 数据面监听地址（host:port）                                                     | `:8080`（全接口）             |
 | `--admin-listen`             | `-a` | 管理面监听地址（须内网 IP，⛔ 不绑公网）                                        | 关闭                            |
 | `--allow-loopback`           | `-L` | 出网校验放行环回地址（本地 Ollama 等）                                          | 关                              |
+| `--allow-open`               | —    | 允许「非环回 + callers 为空」的无鉴权开放网关（默认拒绝）                       | 关                              |
 | `--pprof-listen`             | `-p` | pprof 排障端点（只绑环回，⛔ 不绑公网）                                         | 关闭                            |
 | `--cancel-grace`             | `-g` | 延迟取消窗口（0 = 立即取消）                                                    | `0`                           |
 | `--cancel-grace-provider`    | `-G` | 按 provider 覆盖延迟窗口（`provider=时长`，可重复）                           | —                              |
