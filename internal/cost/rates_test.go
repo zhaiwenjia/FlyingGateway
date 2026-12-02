@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // 本文件是 config/rates.json 与 SDD 5.4 费率总表（快照 2026-11-13）的逐行对账测试。
@@ -448,5 +449,25 @@ func TestLoadRatesFieldPresence(t *testing.T) {
 				t.Fatalf("第 %d 行 %q 缺字段 %q（SDD 5.4.13 字段清单必须齐）", i+1, name, k)
 			}
 		}
+	}
+}
+
+// TestExpiredModels 钉住 R24：限价到期必须可被查询出来（过去 ⇒ 命中，未来 ⇒ 不命中）。
+func TestExpiredModels(t *testing.T) {
+	r := &Rates{rows: map[string]*ModelRate{
+		"past":   {Model: "past", PriceValidUntil: "2026-01-01"},
+		"future": {Model: "future", PriceValidUntil: "2099-12-31"},
+		"none":   {Model: "none"},
+	}}
+	got := r.ExpiredModels(time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC))
+	if len(got) != 1 || got[0] != "past" {
+		t.Fatalf("ExpiredModels = %v，期望 [past]（future 与空值都不算过期）", got)
+	}
+	// 反向锁：到期日当天不算过期（按日期比较，< today 才过期）。
+	r2 := &Rates{rows: map[string]*ModelRate{
+		"today": {Model: "today", PriceValidUntil: "2026-12-02"},
+	}}
+	if got := r2.ExpiredModels(time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)); len(got) != 0 {
+		t.Errorf("到期日当天 = %v，期望空（当天仍有效）", got)
 	}
 }

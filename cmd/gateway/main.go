@@ -254,6 +254,13 @@ func run(args []string, stdout io.Writer) int {
 		logger.Error("费率表加载失败", "path", opts.ratesPath, "err", err)
 		return 1
 	}
+	// ⭐ R24：限价到期要**可见**。此前 price_valid_until 只解析不消费，
+	// 过期价照算且无提示 ⇒ 账单与实际不符。这里只告警（fail-open）：
+	// 拒用会把一次配置疏漏变成整机不可用。
+	if expired := rates.ExpiredModels(time.Now()); len(expired) > 0 {
+		logger.Warn("费率表存在已过限价期的模型（计价仍按表内单价，请重取官方价）",
+			"models", expired, "count", len(expired))
+	}
 
 	// 治理组件（显式配置才启用；⛔ 不静默按 0 处理）。
 	var bucket *policy.TokenBucket
