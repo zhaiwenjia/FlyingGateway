@@ -306,6 +306,9 @@ type upstreamAuth struct {
 	headers map[string]string
 	// onRateLimited 在上游回 429 时被调（Retry-After 已解析；0 = 上游未给）。
 	onRateLimited func(retryAfter time.Duration)
+	// onRetryAfterDownstream 把上游 429 的 Retry-After **回写给客户端**（R16）。
+	// 与 onRateLimited 分开：前者是令牌池冷却信号，后者是下游可观测的等待提示。
+	onRetryAfterDownstream func(retryAfter time.Duration)
 	// onDone 归还「每把 key 的在途并发位」（SDD specs/002-quota-visibility）。
 	// ⚠️ 必须**恰好一次**：由 `release` 包 `sync.Once`，调用方用 defer 即可 ——
 	// 重复归还会把计数减负，`inFlight >= maxPerKey` 永远为假 ⇒ 并发上限被静默关掉。
@@ -336,8 +339,16 @@ func (t *authTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	resp, err := t.base.RoundTrip(r)
-	if err == nil && resp != nil && payload != nil && payload.onRateLimited != nil && resp.StatusCode == http.StatusTooManyRequests {
-		payload.onRateLimited(parseRetryAfter(resp.Header.Get("Retry-After")))
+	if err == nil && resp != nil && payload != nil && resp.StatusCode == http.StatusTooManyRequests {
+		wait := parseRetryAfter(resp.Header.Get("Retry-After"))
+		if payload.onRateLimited != nil {
+			payload.onRateLimited(wait)
+		}
+		// ⭐ R16：上游说「等 N 秒」，下游就必须看到同一个 N —— 否则客户端按自己的
+		// 退避重打，把上游的配额窗口踩得更碎（实测 NGAS 侧 1s 后就重试）。
+		if payload.onRetryAfterDownstream != nil && wait > 0 {
+			payload.onRetryAfterDownstream(wait)
+		}
 	}
 	return resp, err
 }
@@ -892,6 +903,8 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 	// 调用方 API key 与自有令牌解耦，上游头永远是池内令牌）。
 	payload, waitHint, authDetail := buildUpstreamAuth(s.pools, ad, res.CredentialRef, est, s.maxTokenWait)
 	if authDetail == nil && payload != nil {
+		// ⭐ R16：上游 429 的 Retry-After 回写下游（writeFinalError 读 hint）。
+		payload.onRetryAfterDownstream = func(d time.Duration) { h.setRetryAfterHint(d) }
 		// 本尝试收口（含流式全程）才归还该 key 的并发位 —— 与端点级并发位同口径。
 		defer payload.release()
 	}

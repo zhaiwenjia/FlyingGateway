@@ -998,3 +998,26 @@ func TestCostResponseHeader(t *testing.T) {
 		t.Fatalf("X-Gateway-Cost-Source = %q，期望三值之一", src)
 	}
 }
+
+// TestUpstreamRetryAfterPassthrough R16：上游 429 的 Retry-After 必须回写下游。
+//
+// 场景：单端点、单令牌，上游回 429 + Retry-After: 7 ⇒ 客户端拿到的 429 头
+// 也必须是 7。⛔ 不能让客户端按自己的退避（1s）重打 —— 那会把上游配额窗口踩得更碎。
+func TestUpstreamRetryAfterPassthrough(t *testing.T) {
+	t.Setenv("TEST_KEY_POOL", "tok-A")
+	e := newEnv(t, func(base string) []epSpec {
+		ep := primaryEP(base)
+		ep.credRef = "TEST_KEY_POOL"
+		return []epSpec{ep}
+	}, nil, nil)
+	e.up.setRateLimit("Bearer tok-A", 1, 7)
+
+	resp := e.postJSON("/v1/chat/completions", chatHelloBody, nil)
+	readBody(t, resp)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("状态 = %d，期望 429（上游限流）", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "7" {
+		t.Errorf("Retry-After = %q，期望 \"7\"（上游给的值必须回落客户端）", got)
+	}
+}
