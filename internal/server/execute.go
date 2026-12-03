@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -948,6 +949,9 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 		detail      *core.ErrorDetail
 		encoder     = newClientEncoder(mode, req.Model)
 		headWritten bool
+		// ⭐ R20：Messages 的 usage 在 `message_delta` 里，而费用要到收口才知道 ⇒
+		// 把这一帧**暂存**，收口时注入 cost_micros 再发（否则客户端只看到 0）。
+		heldUsageFrame []byte
 	)
 	for _, d := range degs {
 		encoder.AddDegradation(d)
@@ -978,6 +982,16 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 				break
 			}
 			if len(b) > 0 {
+				// ⭐ R20：Messages 的 usage 帧先扣住（末尾注入费用后再发）。
+				if mode == modeMessages {
+					if bufferHasUsage(b) {
+						heldUsageFrame = b
+						if os.Getenv("FG_R20_DEBUG") != "" {
+							println("R20 debug: held len=", len(b))
+						}
+						continue
+					}
+				}
 				if err := writeStreamBytes(w, b, &headWritten, mode); err != nil {
 					// 客户端写失败 = 断连第三信号（统一 SDD 6.6 要求 1）。
 					h.trigger(reasonClientDisconnect, false)
@@ -1016,6 +1030,10 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 		if req.Stream {
 			_, _ = encoder.Encode(stream.Frame{Kind: stream.FrameDone, Status: core.StatusCancelled, Usage: resp.Usage})
 			if b, err := encoder.Finish(); err == nil {
+				// ⭐ R20：取消也要把已产生的费用交给还能读到的客户端。
+				if c, ok := s.currentCost(h); ok && mode != modeChat {
+					b = injectCostIntoLastUsage(b, c.CostMicros)
+				}
 				if werr := writeStreamBytes(w, b, &headWritten, mode); werr == nil {
 					h.markWritten() // 客户端已断开时写失败无害（fire-and-forget）
 				}
@@ -1036,6 +1054,10 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 			if mode == modeResponses {
 				_, _ = encoder.Encode(stream.Frame{Kind: stream.FrameError, Text: detail.Message, Status: detail.Code})
 				if b, err := encoder.Finish(); err == nil {
+					// ⭐ R20：失败收口同样把已产生的费用带出去（客户端至少能记到这一笔）。
+					if c, ok := s.currentCost(h); ok {
+						b = injectCostIntoLastUsage(b, c.CostMicros)
+					}
 					if werr := writeStreamBytes(w, b, &headWritten, mode); werr == nil {
 						h.markWritten()
 					}
@@ -1063,11 +1085,26 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 			// 插错形状会让对应 SDK 直接解析失败 —— 宁可这俩通道继续
 			// 「流式不带费用」（改造前所有流式都不带），也不塞一个异形帧。
 			// 非 chat 通道的费用在计费日志里（与这里同一个 `currentCost`）。
-			if mode == modeChat {
+			if len(heldUsageFrame) > 0 {
 				if c, ok := s.currentCost(h); ok {
+					heldUsageFrame = injectCostIntoLastUsage(heldUsageFrame, c.CostMicros)
+				}
+				if err := writeStreamBytes(w, heldUsageFrame, &headWritten, mode); err != nil {
+					h.trigger(reasonClientDisconnect, false)
+				} else {
+					h.markWritten()
+				}
+				heldUsageFrame = nil
+			}
+			if c, ok := s.currentCost(h); ok {
+				if mode == modeChat {
 					if frame := buildCostFrame(c.CostMicros); len(frame) > 0 {
 						b = injectCostFrameBeforeDone(b, frame)
 					}
+				} else {
+					// ⭐ R20：Responses / Messages 没有「空 choices chunk」这种载体，
+					// 把费用注入**最后一个带 usage 的事件**（纯增量字段，SDK 忽略未知键）。
+					b = injectCostIntoLastUsage(b, c.CostMicros)
 				}
 			}
 			if err := writeStreamBytes(w, b, &headWritten, mode); err != nil {

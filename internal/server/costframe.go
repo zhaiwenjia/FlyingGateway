@@ -78,3 +78,125 @@ func buildCostFrame(costMicros int64) []byte {
 	}
 	return []byte("data: " + string(b) + "\n\n")
 }
+
+// injectCostIntoLastUsage 把 cost_micros 注入**最后一个带 usage 的 SSE 数据行**。
+//
+// 【为什么不追加一帧】Responses 的每个事件必须是 `response.*` 类型、Messages 的每个
+// 事件都带 `type`；自造事件会被对应 SDK 当未知事件静默丢弃，等于没发。注入字段是
+// 纯增量 —— SDK 不认识的新键会被忽略，认得的照常解析。
+//
+// 【为什么按「数据行」而不是「事件块」】编码器一次可能返回**多条事件**的字节
+// （例：`message_start` + `content_block_start` 同批，`message_delta` + `message_stop`
+// 同批）⇒ 按块扫描会在第一条无 usage 的事件上提前返回（2026-12-03 实测踩到：
+// 整条流一条都没注入）。
+func injectCostIntoLastUsage(tail []byte, costMicros int64) []byte {
+	lines := bytes.Split(tail, []byte("\n"))
+	idx := -1
+	for i, line := range lines {
+		if dataLineHasUsage(line) {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return tail
+	}
+	patched, ok := patchDataLine(lines[idx], costMicros)
+	if !ok {
+		return tail
+	}
+	lines[idx] = patched
+	return bytes.Join(lines, []byte("\n"))
+}
+
+// dataLineHasUsage 判断该行是 `data: {…}` 且带 usage（顶层或 `response.usage`）。
+func dataLineHasUsage(line []byte) bool {
+	_, ok := dataLinePayload(line)
+	return ok
+}
+
+// dataLinePayload 解析 `data:` 行 JSON，并确认它带 usage 对象。
+func dataLinePayload(line []byte) (map[string]json.RawMessage, bool) {
+	if !bytes.HasPrefix(line, []byte("data:")) {
+		return nil, false
+	}
+	payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+	if len(payload) == 0 || payload[0] != '{' {
+		return nil, false
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &top); err != nil {
+		return nil, false
+	}
+	if raw, ok := top["usage"]; ok && len(raw) > 0 && raw[0] == '{' {
+		return top, true
+	}
+	if rawResp, ok := top["response"]; ok && len(rawResp) > 0 && rawResp[0] == '{' {
+		var inner map[string]json.RawMessage
+		if err := json.Unmarshal(rawResp, &inner); err == nil {
+			if raw, ok := inner["usage"]; ok && len(raw) > 0 && raw[0] == '{' {
+				return top, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// patchDataLine 只改这一条 data 行，其余字节逐字保留。
+func patchDataLine(line []byte, costMicros int64) ([]byte, bool) {
+	payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+	patched, err := injectCostIntoPayload(payload, costMicros)
+	if err != nil {
+		return line, false
+	}
+	out := make([]byte, 0, len("data: ")+len(patched))
+	out = append(out, []byte("data: ")...)
+	out = append(out, patched...)
+	return out, true
+}
+
+// injectCostIntoPayload 注入费用，兼容两种形状：
+//   - 顶层 `usage`（Messages 的 message_delta / chat）
+//   - `response.usage`（Responses 的 response.completed）
+func injectCostIntoPayload(payload []byte, costMicros int64) ([]byte, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &top); err != nil {
+		return payload, err
+	}
+	if _, ok := top["usage"]; ok {
+		return injectCostIntoBody(payload, costMicros)
+	}
+	rawResp, ok := top["response"]
+	if !ok || len(rawResp) == 0 || rawResp[0] != '{' {
+		return payload, nil
+	}
+	var inner map[string]json.RawMessage
+	if err := json.Unmarshal(rawResp, &inner); err != nil {
+		return payload, err
+	}
+	innerUsage := map[string]json.RawMessage{}
+	if raw, ok := inner["usage"]; ok && len(raw) > 0 && string(raw) != "null" {
+		_ = json.Unmarshal(raw, &innerUsage)
+	}
+	innerUsage["cost_micros"] = json.RawMessage(strconv.FormatInt(costMicros, 10))
+	encodedUsage, err := json.Marshal(innerUsage)
+	if err != nil {
+		return payload, err
+	}
+	inner["usage"] = encodedUsage
+	encodedInner, err := json.Marshal(inner)
+	if err != nil {
+		return payload, err
+	}
+	top["response"] = encodedInner
+	return json.Marshal(top)
+}
+
+// bufferHasUsage 判断一段编码输出里是否**任意**数据行带 usage（一帧可能含多条事件）。
+func bufferHasUsage(b []byte) bool {
+	for _, line := range bytes.Split(b, []byte("\n")) {
+		if dataLineHasUsage(line) {
+			return true
+		}
+	}
+	return false
+}
