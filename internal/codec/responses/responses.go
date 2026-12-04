@@ -61,9 +61,19 @@ type respReasoningIn struct {
 }
 
 // respToolIn 是 tools[] 元素（function 形状）。
+//
+// ⭐ 2026-12-04：同时接受**标准 Responses 扁平形状**与旧的**嵌套 function 形状**。
+// OpenAI 官方 /v1/responses 的工具是 `{"type":"function","name":…,"parameters":…}`
+// （扁平）；本仓早期只解析嵌套形状 ⇒ 标准客户端（NGAS 的 Responses 编码器）
+// 发扁平工具时 Name 为空 ⇒ 400 "function tool requires name."。
+// ⇒ 扁平字段提为首选，`function` 仅作向后兼容；两者都缺 name 时**显式报错**，
+// 不再把空名字透传给上游（错误在解码层就响亮，而不是变成一次模型调用失败）。
 type respToolIn struct {
-	Type     string `json:"type"`
-	Function *struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+	Function    *struct {
 		Name        string          `json:"name"`
 		Description string          `json:"description"`
 		Parameters  json.RawMessage `json:"parameters"`
@@ -177,10 +187,17 @@ func DecodeRequest(body []byte) (*core.Request, error) {
 	}
 	for _, t := range req.Tools {
 		tool := core.Tool{Type: t.Type}
-		if t.Function != nil {
+		// 扁平（标准）优先；嵌套仅向后兼容。
+		tool.Name = t.Name
+		tool.Description = t.Description
+		tool.Parameters = t.Parameters
+		if tool.Name == "" && t.Function != nil {
 			tool.Name = t.Function.Name
 			tool.Description = t.Function.Description
 			tool.Parameters = t.Function.Parameters
+		}
+		if tool.Type == "function" && tool.Name == "" {
+			return nil, fmt.Errorf("responses: function tool requires name")
 		}
 		out.Tools = append(out.Tools, tool)
 	}
@@ -249,7 +266,13 @@ func decodeInput(raw json.RawMessage) ([]core.Message, error) {
 	}
 	for _, it := range items {
 		switch it.Type {
-		case "message":
+		// ⭐ 2026-12-04：`type` 为空且带 role 的项按 message 处理。
+		// OpenAI Responses 的 easy-input 允许省略 `type`（`{"role":"user",...}`），
+		// 只认字面 "message" 会把这类合法输入**静默丢光** ⇒ 400 input is required。
+		case "message", "":
+			if it.Type == "" && it.Role == "" {
+				continue
+			}
 			content, err := decodeContent(it.Content)
 			if err != nil {
 				return nil, fmt.Errorf("responses: message item content 解析失败: %w", err)
@@ -670,7 +693,21 @@ type respEventOut struct {
 	ContentIndex   int              `json:"content_index,omitempty"`
 	ItemID         string           `json:"item_id,omitempty"`
 	Delta          string           `json:"delta,omitempty"`
+	Item           *respItemOut     `json:"item,omitempty"`
 	Response       *respResponseOut `json:"response,omitempty"`
+}
+
+// respItemOut 是 output_item.added / output_item.done 携带的 item。
+// OpenAI Responses 的标准流在 function_call 上依次发 added → arguments.delta → done；
+// 客户端（NGAS）按 done 收口工具调用。2026-12-04 实测：只发 arguments.delta 时
+// 客户端看不到工具调用 ⇒ 误判为空回复 ⇒ 触发「只输出纯文本」的补救提示。
+type respItemOut struct {
+	Type      string `json:"type"`
+	ID        string `json:"id,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+	Status    string `json:"status,omitempty"`
 }
 
 // EventEncoder 把内部帧编码为 response.* SSE 事件（统一 SDD 3.4 / 4.3.1）：
@@ -789,9 +826,20 @@ func (e *EventEncoder) Encode(f stream.Frame) ([]byte, error) {
 		})
 	case stream.FrameToolCallArgsDelta:
 		if f.Arguments == "" && f.Text != "" {
-			// 补名帧（output_item.added 语义）：只登记函数名，不发事件。
+			// 补名帧 ⇒ 发标准 `response.output_item.added`（arguments 尚未开始）。
 			e.noteCall(f.ToolCallID, f.Text, "")
-			return nil, nil
+			idx := e.callIndexFor(f.ToolCallID)
+			return e.marshalEvent("response.output_item.added", respEventOut{
+				Type:        "response.output_item.added",
+				OutputIndex: idx,
+				Item: &respItemOut{
+					Type:   "function_call",
+					ID:     f.ToolCallID,
+					CallID: f.ToolCallID,
+					Name:   f.Text,
+					Status: "in_progress",
+				},
+			})
 		}
 		e.noteCall(f.ToolCallID, f.Text, f.Arguments)
 		idx := e.callIndexFor(f.ToolCallID)
@@ -1001,13 +1049,39 @@ func (e *EventEncoder) Finish() ([]byte, error) {
 	case "response.incomplete":
 		resp.Incomplete = &respIncompleteOut{Reason: e.errMessage}
 	}
-	out, err := e.marshalEvent(name, respEventOut{
+	// ⭐ 2026-12-04：终态前按调用顺序补发标准 `response.output_item.done`。
+	// 客户端以 done 收口 function_call；缺它 ⇒ 工具调用在流式路径上丢失。
+	var out []byte
+	for _, key := range e.callOrder {
+		id := key
+		if key == "_" {
+			id = ""
+		}
+		ev, err := e.marshalEvent("response.output_item.done", respEventOut{
+			Type:        "response.output_item.done",
+			OutputIndex: e.callIndexFor(key),
+			Item: &respItemOut{
+				Type:      "function_call",
+				ID:        id,
+				CallID:    id,
+				Name:      e.callNames[key],
+				Arguments: e.callArgs[key],
+				Status:    "completed",
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev...)
+	}
+	terminal, err := e.marshalEvent(name, respEventOut{
 		Type:     name,
 		Response: resp,
 	})
 	if err != nil {
 		return nil, err
 	}
+	out = append(out, terminal...)
 	out = append(out, []byte("data: [DONE]\n\n")...)
 	return out, nil
 }
