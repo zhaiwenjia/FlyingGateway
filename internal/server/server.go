@@ -142,6 +142,10 @@ type Server struct {
 	prober *upstreamProber
 	// shuttingDown 由 Shutdown 置位：readiness 转 503（先摘流量再排空，K8s readiness 口径）。
 	shuttingDown atomic.Bool
+	// activeRequests 是**请求级**在途数（排空判断用）；与过载闸的 inFlight
+	// （**上游尝试级**计数，execute.go 用）是两回事 ⇒ 必须分开，否则排空计数
+	// 会把「一次请求多次尝试」算成多个请求，且污染 load shedding 的阈值判断。
+	activeRequests atomic.Int64
 
 	allowLoopback bool
 	pollInterval  time.Duration
@@ -325,7 +329,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/cancel", s.callers.wrap(s.handleCancel))
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /health/readiness", s.handleReadiness)
-	return mux
+	// ⭐ R19：在途计数包在整棵数据面之外 —— 排空判断只认「还有没有请求没结束」。
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.activeRequests.Add(1)
+		defer s.activeRequests.Add(-1)
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // handleReadiness 是就绪探针（GET /health/readiness，K8s readiness 口径：管「能不能接流量」）：
@@ -417,13 +426,31 @@ func ValidateAdminAddr(addr string) error {
 
 // Shutdown 优雅关闭：进程关闭 ⇒ 全部在途执行以 shutdown 原因立即收口
 // （统一 SDD 6.6 要求 4 / 8.5）。
-func (s *Server) Shutdown() {
-	s.shuttingDown.Store(true) // readiness 转 503：先摘流量（K8s readiness 口径）
+// BeginDrain 摘流量（readiness 503 + 停上游巡检），**不动在途请求**。
+//
+// ⭐ R19（2026-12-03）：停机分两段 —— 先摘流量，等在途请求在 drain_grace 内自然收口，
+// 超时才强制取消。此前 `Shutdown()` 直接 cancelAll ⇒ 正在生成的长回答被当场砍断，
+// 客户端拿到半截/错误而不是完整结果（I24）。
+func (s *Server) BeginDrain() {
+	s.shuttingDown.Store(true)
 	if s.prober != nil {
-		s.prober.Stop() // 停上游巡检（⛔ 关闭后继续敲上游）
+		s.prober.Stop()
 	}
+}
+
+// CancelAll 强制取消所有在途执行（drain 超时后的兜底）。
+func (s *Server) CancelAll() {
 	s.cancels.cancelAll(reasonShutdown)
 }
+
+// Shutdown 保留旧语义（摘流量 + 立即取消），供不需要排空的调用方使用。
+func (s *Server) Shutdown() {
+	s.BeginDrain()
+	s.CancelAll()
+}
+
+// InFlight 返回当前在途请求数（排空时用它判断「是否已经空场」）。
+func (s *Server) InFlight() int64 { return s.activeRequests.Load() }
 
 // ExecutionSnapshot 返回指定 client_request_id 的执行观测快照（测试与排障用，
 // 统一 SDD 6.5 L1 网关自证）。

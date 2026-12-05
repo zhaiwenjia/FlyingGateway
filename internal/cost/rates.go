@@ -114,6 +114,32 @@ type Rates struct {
 	rows map[string]*ModelRate
 }
 
+// ExpiredModels 返回限价已过期的模型名（按 PriceValidUntil 与 now 的日期比较）。
+//
+// 为什么要有它：`price_valid_until` 此前只被解析、从未被消费（调研文档 I26），
+// 过期价仍照算 ⇒ 账单与实际不符且无任何提示。这里只做**告警**（fail-open）：
+// 启动时由 main 打 WARN，计价路径不变 —— 拒用会让一次配置疏漏变成整机不可用，
+// 与「原型 / 验证框架」的定位不符。
+//
+// ⚠️ 只比较日期（YYYY-MM-DD），无时区语义：费率表是**日**粒度快照。
+func (r *Rates) ExpiredModels(now time.Time) []string {
+	if r == nil {
+		return nil
+	}
+	today := now.Format("2006-01-02")
+	var out []string
+	for model, row := range r.rows {
+		if row == nil || row.PriceValidUntil == "" {
+			continue
+		}
+		if row.PriceValidUntil < today {
+			out = append(out, model)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // ratesFile 是 config/rates.json 的顶层结构。
 type ratesFile struct {
 	USDToCNY     float64     `json:"usd_to_cny"`

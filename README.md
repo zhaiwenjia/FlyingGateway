@@ -87,8 +87,9 @@
 |---|---|---|
 | 三入口统一管线 | Chat / Responses / Anthropic Messages 同一转发管线，同族协议零翻译 | 6.1 |
 | 11 家供应商适配 | 出站优先 Responses 形，Claude 走 Anthropic Messages、Gemini 走原生 SDK；usage 逐家归一 | 6.4 |
-| 路由与降级 | `priority` 有序降级链 / `round_robin`，决策可复现，降级不可用显式报错 | 6.4 |
+| 路由与降级 | `priority` 有序降级链（同输入同决策）；`round_robin` **按调用顺序轮转**（计数器驱动，跨请求不可复现）；降级不可用显式报错 | 6.4 |
 | 熔断三态 | 连续可归因失败阈值 → 冷却 → 半开探测；期间跳过转降级链 | 6.4 |
+| 熔断状态边界 | **仅进程内**（不跨实例、不走 Redis）：多实例部署时各实例独立计数；需要全局熔断请在外层（如 LB / 调用方）做，⛔ 不要指望 FG 内部共享（R23 显式声明） | — |
 | 失败类型 fallback | 七类失败类型（`general` / `context_window` / `content_policy` / `budget` / `rate_limit` / `timeout` / `upstream_error`）各配降级链 | 6.4 |
 | 多层限流 | 契约桶（端点 / 调用方 `tpm·rpm·burst_s`）+ 并发位 + 过载闸；未登记不限流、无默认值 | 6.4、6.5 |
 | 多 key 令牌池 | 同供应商多 key 三层配额（`per_key` / `shared` / `key_limits`），N key = N 份容量 | 6.4 |
@@ -123,7 +124,7 @@ FlyingGateway/                  ← 仓库根
 │   ├── adapter/                11 家供应商适配器（出站协议转换、usage 归一）
 │   ├── registry/               端点注册表（路由的唯一真源）
 │   ├── routing/                路由与降级链
-│   ├── detect/                 断连检测
+│   ├── detect/                 供应商识别（按 base_url / 响应特征判定 adapter）
 │   ├── policy/                 限流与预算（令牌桶、token 预算）
 │   ├── security/               出网校验、凭据脱敏
 │   ├── usage/                  用量归一
@@ -171,6 +172,7 @@ go run ./cmd/gateway -config config/gateway.example.json -rates config/rates.jso
 三个路径参数都有默认值（`config/gateway.example.json` / `config/rates.json` / `:8080`），
 在仓库根目录下 `./bin/gateway` 一条命令即可起；启动日志走 stderr，`{"status":"ok"}` 出现即就绪。
 ⚠️ `-listen` 默认 `:8080` 是**全接口**监听，对外部署时显式给内网 IP（如示例的 `127.0.0.1:8080`）。
+⚠️ **2026-12-02 起**：`callers` 为空且监听非环回 ⇒ **拒绝启动**（R15：无鉴权开放网关，任何能连到该端口的人都能烧上游额度）。本机单机调试用 `-listen 127.0.0.1:8080`；确实要开放且无调用方登记时，显式加 `--allow-open` 承认风险。
 
 可选开关（全表见「七、运行参数」）：
 
@@ -482,7 +484,7 @@ usage）→ `message_stop`。
 | `breaker`           | 可选，端点熔断三态配置 `{failure_threshold, cooldown_s, probe}`（连续可归因失败阈值 / 冷却秒数 / 半开同时放行探测数）；缺省 = `5 / 30 / 1` |
 
 - **路由语义**：`priority` = 显式有序降级链（主端点失败沿链回退，降级目标须可用，
-  不可用显式报错）；`round_robin` = 轮转。路由决策可复现，顺序不依赖遍历偶然性。
+  不可用显式报错）；`round_robin` = 轮转（计数器驱动，**跨请求不可复现**：第 N 次请求落到哪家取决于此前调用次数）。`priority` 的决策可复现，顺序不依赖遍历偶然性。
 - **配额与过载（锚点分离）**：限流锚定套餐契约（端点 `rate_limit` / 调用方 `callers.rate_limit`
   按登记走，未登记 ⇒ 不限流），过载保护锚定实测容量（`--max-in-flight`）；
   两道闸并联判定，超限一律 `429` + `Retry-After`。多供应商混合流量下，每次上游尝试
@@ -580,6 +582,7 @@ usage）→ `message_stop`。
 | `--listen`                   | `-l` | 数据面监听地址（host:port）                                                     | `:8080`（全接口）             |
 | `--admin-listen`             | `-a` | 管理面监听地址（须内网 IP，⛔ 不绑公网）                                        | 关闭                            |
 | `--allow-loopback`           | `-L` | 出网校验放行环回地址（本地 Ollama 等）                                          | 关                              |
+| `--allow-open`               | —    | 允许「非环回 + callers 为空」的无鉴权开放网关（默认拒绝）                       | 关                              |
 | `--pprof-listen`             | `-p` | pprof 排障端点（只绑环回，⛔ 不绑公网）                                         | 关闭                            |
 | `--cancel-grace`             | `-g` | 延迟取消窗口（0 = 立即取消）                                                    | `0`                           |
 | `--cancel-grace-provider`    | `-G` | 按 provider 覆盖延迟窗口（`provider=时长`，可重复）                           | —                              |

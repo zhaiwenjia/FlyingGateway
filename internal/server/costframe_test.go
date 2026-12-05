@@ -76,3 +76,33 @@ func TestInjectCostFrameBeforeDone_NoDone(t *testing.T) {
 		t.Fatalf("没有 [DONE] 时应追加，实得 %s", out)
 	}
 }
+
+// TestInjectCostIntoLastUsage R20：只改**最后一个**带 usage 的事件块；
+// 早先事件里的 usage（通常为 0）必须逐字不动。
+func TestInjectCostIntoLastUsage(t *testing.T) {
+	tail := []byte("" +
+		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3}}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}\n\n")
+	out := injectCostIntoLastUsage(tail, 7)
+	blocks := bytes.SplitAfter(out, []byte("\n\n"))
+	if !bytes.Contains(blocks[len(blocks)-2], []byte(`"cost_micros":7`)) {
+		t.Fatalf("最后一个 usage 未注入费用：%s", out)
+	}
+	// 反向锁：首个 usage（input_tokens:3 的那个）不得被改
+	if bytes.Contains(blocks[1], []byte("cost_micros")) {
+		t.Errorf("早先事件的 usage 被改动（应只改最后一个）：%s", blocks[1])
+	}
+	// 无 usage 的块原样
+	if bytes.Contains(blocks[0], []byte("cost_micros")) {
+		t.Error("无 usage 的事件被塞了字段")
+	}
+}
+
+// TestInjectCostIntoLastUsageNoUsage：没有 usage 时整段原样返回（⛔ 不造自形事件）。
+func TestInjectCostIntoLastUsageNoUsage(t *testing.T) {
+	tail := []byte("event: response.output_text.delta\ndata: {\"delta\":\"x\"}\n\n")
+	if out := injectCostIntoLastUsage(tail, 7); !bytes.Equal(out, tail) {
+		t.Fatalf("无 usage 时应原样返回，实得 %s", out)
+	}
+}

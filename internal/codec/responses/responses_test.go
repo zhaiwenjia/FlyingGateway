@@ -76,6 +76,70 @@ func TestDecodeRequest_ItemMapping(t *testing.T) {
 	}
 }
 
+// TestDecodeRequest_FlatToolsStandard 钉住**标准 Responses 扁平工具**可解析。
+// 2026-12-04 实测：只解析嵌套 function ⇒ 标准客户端发扁平工具时 Name 为空 ⇒
+// 上游 400 "function tool requires name."。
+func TestDecodeRequest_FlatToolsStandard(t *testing.T) {
+	body := []byte(`{"model":"m","input":[{"type":"message","role":"user","content":"hi"}],
+		"tools":[{"type":"function","name":"read_file","description":"读文件",
+		"parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]}`)
+	req, err := DecodeRequest(body)
+	if err != nil {
+		t.Fatalf("DecodeRequest 报错: %v", err)
+	}
+	if len(req.Tools) != 1 || req.Tools[0].Name != "read_file" {
+		t.Fatalf("扁平工具未解析出 name: %+v", req.Tools)
+	}
+	if req.Tools[0].Description != "读文件" {
+		t.Errorf("description 丢: %+v", req.Tools[0])
+	}
+	var params map[string]any
+	if err := json.Unmarshal(req.Tools[0].Parameters, &params); err != nil {
+		t.Fatalf("parameters 不是合法 JSON: %v", err)
+	}
+	if params["type"] != "object" {
+		t.Errorf("parameters 映射错: %+v", params)
+	}
+}
+
+// TestDecodeRequest_NestedToolsBackwardCompat 钉住旧嵌套形状仍可用（不回归）。
+func TestDecodeRequest_NestedToolsBackwardCompat(t *testing.T) {
+	body := []byte(`{"model":"m","input":"hi",
+		"tools":[{"type":"function","function":{"name":"f","description":"d",
+		"parameters":{"type":"object"}}}]}`)
+	req, err := DecodeRequest(body)
+	if err != nil {
+		t.Fatalf("DecodeRequest 报错: %v", err)
+	}
+	if len(req.Tools) != 1 || req.Tools[0].Name != "f" {
+		t.Fatalf("嵌套工具兼容失败: %+v", req.Tools)
+	}
+}
+
+// TestDecodeRequest_UntypedMessageItem 钉住 easy-input（省略 type）不被静默丢弃。
+func TestDecodeRequest_UntypedMessageItem(t *testing.T) {
+	body := []byte(`{"model":"m","input":[{"role":"user","content":"你好"}]}`)
+	req, err := DecodeRequest(body)
+	if err != nil {
+		t.Fatalf("DecodeRequest 报错: %v", err)
+	}
+	if len(req.Messages) != 1 || req.Messages[0].Role != "user" {
+		t.Fatalf("无 type 的 message 项被丢弃: %+v", req.Messages)
+	}
+	if len(req.Messages[0].Content) != 1 || req.Messages[0].Content[0].Text != "你好" {
+		t.Errorf("content 映射错: %+v", req.Messages[0].Content)
+	}
+}
+
+// TestDecodeRequest_FunctionToolWithoutNameRejected 钉住缺名字在解码层就报错，
+// 不透传给上游（否则表现为一次「模型调用失败」）。
+func TestDecodeRequest_FunctionToolWithoutNameRejected(t *testing.T) {
+	body := []byte(`{"model":"m","input":"hi","tools":[{"type":"function"}]}`)
+	if _, err := DecodeRequest(body); err == nil {
+		t.Fatal("缺 name 的 function 工具应报错")
+	}
+}
+
 // TestDecodeRequest_ReasoningItemSummaryFallback 钉住 reasoning item 无 content[] 时
 // 退回 summary[]（文本不丢）。
 func TestDecodeRequest_ReasoningItemSummaryFallback(t *testing.T) {
@@ -465,16 +529,21 @@ func TestEventEncoder_FinishCompleted(t *testing.T) {
 		t.Fatalf("Finish 报错: %v", err)
 	}
 	evs := sseEvents(t, out)
-	if len(evs) != 2 {
-		t.Fatalf("Finish 应产出 终态事件 + [DONE] 共 2 条，实得 %d：%+v", len(evs), evs)
+	// ⭐ 2026-12-04：终态前补发标准 output_item.done（客户端以它收口工具调用）
+	// ⇒ done + completed + [DONE] 共 3 条。
+	if len(evs) != 3 {
+		t.Fatalf("Finish 应产出 done + 终态 + [DONE] 共 3 条，实得 %d：%+v", len(evs), evs)
 	}
-	if evs[1].Name != "" || evs[1].Payload != "[DONE]" {
-		t.Errorf("末条应为 data: [DONE]，实得 %+v", evs[1])
+	if evs[2].Name != "" || evs[2].Payload != "[DONE]" {
+		t.Errorf("末条应为 data: [DONE]，实得 %+v", evs[2])
 	}
-	if evs[0].Name != "response.completed" {
-		t.Errorf("终态事件应为 response.completed，实得 %q", evs[0].Name)
+	if evs[0].Name != "response.output_item.done" {
+		t.Errorf("倒数第二条应是 output_item.done，实得 %q", evs[0].Name)
 	}
-	m := decodeJSON(t, []byte(evs[0].Payload))
+	if evs[1].Name != "response.completed" {
+		t.Errorf("终态事件应为 response.completed，实得 %q", evs[1].Name)
+	}
+	m := decodeJSON(t, []byte(evs[1].Payload))
 	resp := m["response"].(map[string]any)
 	if resp["object"] != "response" || resp["status"] != "completed" {
 		t.Errorf("终态 response 头字段错: %v", resp)
@@ -547,17 +616,24 @@ func TestEventEncoder_FinishFailedAndIncomplete(t *testing.T) {
 	}
 }
 
-// TestEventEncoder_NameOnlyFrameKeepsName 钉住补名帧（output_item.added 语义）：
-// 不发事件，但函数名进终态 function_call item（⛔ 不静默丢工具名）。
+// TestEventEncoder_NameOnlyFrameKeepsName 钉住补名帧发标准 output_item.added，
+// 且函数名进终态 function_call item（⛔ 不静默丢工具名）。
+// 2026-12-04：客户端以 output_item.done 收口工具调用 ⇒ 流里必须补齐 added/done。
 func TestEventEncoder_NameOnlyFrameKeepsName(t *testing.T) {
 	e := NewEventEncoder("m")
-	// 补名帧：Arguments 空、Text=函数名 ⇒ 不发事件。
 	bName, err := e.Encode(stream.Frame{Kind: stream.FrameToolCallArgsDelta, ToolCallID: "call_1", Text: "get_weather"})
 	if err != nil {
 		t.Fatalf("Encode 报错: %v", err)
 	}
-	if len(bName) != 0 {
-		t.Errorf("补名帧不应发事件，实得 %q", bName)
+	if len(bName) == 0 {
+		t.Fatal("补名帧应发 output_item.added")
+	}
+	added := sseEvents(t, bName)
+	if len(added) != 1 || added[0].Name != "response.output_item.added" {
+		t.Fatalf("补名帧事件错: %+v", added)
+	}
+	if item := decodeJSON(t, []byte(added[0].Payload))["item"].(map[string]any); item["name"] != "get_weather" {
+		t.Errorf("added item 应带工具名，实得 %v", item)
 	}
 	bDelta, err := e.Encode(stream.Frame{Kind: stream.FrameToolCallArgsDelta, ToolCallID: "call_1", Arguments: `{}`})
 	if err != nil {
@@ -567,12 +643,15 @@ func TestEventEncoder_NameOnlyFrameKeepsName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Finish 报错: %v", err)
 	}
-	evs := sseEvents(t, append(bDelta, bTail...))
-	// 只有 1 条参数增量事件 + 终态 + [DONE]（补名帧不发事件）。
-	if len(evs) != 3 {
-		t.Fatalf("应恰有 3 条（1 增量 + 终态 + [DONE]），实得 %d：%+v", len(evs), evs)
+	evs := sseEvents(t, append(append(bName, bDelta...), bTail...))
+	// added + 增量 + done + 终态 + [DONE]。
+	if len(evs) != 5 {
+		t.Fatalf("应恰有 5 条，实得 %d：%+v", len(evs), evs)
 	}
-	resp := decodeJSON(t, []byte(evs[1].Payload))["response"].(map[string]any)
+	if evs[2].Name != "response.output_item.done" {
+		t.Errorf("第 3 条应为 output_item.done，实得 %q", evs[2].Name)
+	}
+	resp := decodeJSON(t, []byte(evs[3].Payload))["response"].(map[string]any)
 	fc := resp["output"].([]any)[0].(map[string]any)
 	if fc["name"] != "get_weather" || fc["arguments"] != "{}" {
 		t.Errorf("终态 function_call item 应带工具名，实得 %v", fc)

@@ -56,6 +56,8 @@ type options struct {
 
 	adminListenAddr string
 	allowLoopback   bool
+	allowOpen       bool
+	drainGrace      time.Duration
 	pprofListen     string
 
 	// 数据面 TLS（2026-11-29，SDD 20261129-secure-transport §3.2）：
@@ -148,7 +150,9 @@ func parseFlags(args []string) (*options, error) {
 	fs.StringVar(&opts.adminListenAddr, "a", "", "同 --admin-listen")
 	fs.BoolVar(&opts.allowLoopback, "allow-loopback", false, "出网校验放行环回地址（本地 Ollama 等，统一 SDD 8.2）")
 	fs.BoolVar(&opts.allowLoopback, "L", false, "同 --allow-loopback")
+	fs.BoolVar(&opts.allowOpen, "allow-open", false, "允许「非环回 + callers 为空」的无鉴权开放网关（R15；默认拒绝）")
 
+	fs.DurationVar(&opts.drainGrace, "drain-grace", 10*time.Second, "停机排空窗口：摘流量后等待在途请求收口的最长时间（R19）")
 	fs.StringVar(&opts.pprofListen, "pprof-listen", "", "pprof 排障端点监听地址（默认关闭；只绑环回 IP，⛔ 不绑公网）")
 	fs.StringVar(&opts.pprofListen, "p", "", "同 --pprof-listen")
 
@@ -252,6 +256,13 @@ func run(args []string, stdout io.Writer) int {
 		logger.Error("费率表加载失败", "path", opts.ratesPath, "err", err)
 		return 1
 	}
+	// ⭐ R24：限价到期要**可见**。此前 price_valid_until 只解析不消费，
+	// 过期价照算且无提示 ⇒ 账单与实际不符。这里只告警（fail-open）：
+	// 拒用会把一次配置疏漏变成整机不可用。
+	if expired := rates.ExpiredModels(time.Now()); len(expired) > 0 {
+		logger.Warn("费率表存在已过限价期的模型（计价仍按表内单价，请重取官方价）",
+			"models", expired, "count", len(expired))
+	}
 
 	// 治理组件（显式配置才启用；⛔ 不静默按 0 处理）。
 	var bucket *policy.TokenBucket
@@ -331,6 +342,12 @@ func run(args []string, stdout io.Writer) int {
 		logger.Error("数据面拒绝启动", "err", err)
 		return 1
 	}
+	// ⭐ R15（2026-12-02）：TLS 只证明传输加密，不回答「你是谁」。callers 为空
+	// 且绑非环回时，任何能连到该端口的进程都能直接烧上游额度 ⇒ 默认拒绝启动。
+	if err := server.ValidateAuthPosture(opts.listenAddr, len(reg.Callers), opts.allowOpen); err != nil {
+		logger.Error("数据面拒绝启动", "err", err)
+		return 1
+	}
 	var dataTLS *tls.Config
 	if tlsOn {
 		if opts.tlsCert == "" || opts.tlsKey == "" {
@@ -344,7 +361,9 @@ func run(args []string, stdout io.Writer) int {
 		}
 		dataTLS = cfg
 	}
-	dataSrv := &http.Server{Addr: opts.listenAddr, Handler: srv.Handler(), TLSConfig: dataTLS}
+	// ⭐ R19：超时统一由 server.NewHTTPServer 给（ReadHeaderTimeout / IdleTimeout；
+	// ⛔ 不设 WriteTimeout —— SSE 长回答会被掐断）。
+	dataSrv := server.NewHTTPServer(opts.listenAddr, srv.Handler(), dataTLS)
 	dataErr := make(chan error, 1)
 	go func() {
 		logger.Info("数据面启动", "addr", opts.listenAddr, "tls", tlsOn,
@@ -380,7 +399,7 @@ func run(args []string, stdout io.Writer) int {
 			_ = dataSrv.Close()
 			return 1
 		}
-		adminSrv = &http.Server{Addr: opts.adminListenAddr, Handler: adminHandler}
+		adminSrv = server.NewHTTPServer(opts.adminListenAddr, adminHandler, nil)
 		go func() {
 			logger.Info("管理面启动", "addr", opts.adminListenAddr)
 			if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -436,7 +455,20 @@ func run(args []string, stdout io.Writer) int {
 	case s := <-sig:
 		logger.Info("收到退出信号，优雅关闭", "signal", s.String())
 	}
-	srv.Shutdown()
+	// ⭐ R19：先摘流量（readiness 503），再给在途请求 drain_grace 收口；超时才取消。
+	srv.BeginDrain()
+	drainGrace := opts.drainGrace
+	if drainGrace <= 0 {
+		drainGrace = 10 * time.Second
+	}
+	deadline := time.Now().Add(drainGrace)
+	for srv.InFlight() > 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := srv.InFlight(); n > 0 {
+		logger.Warn("排空超时，强制取消在途请求", "in_flight", n, "grace", drainGrace.String())
+	}
+	srv.CancelAll()
 	if adminSrv != nil {
 		_ = adminSrv.Close()
 	}
