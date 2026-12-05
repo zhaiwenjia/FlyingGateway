@@ -121,6 +121,20 @@ type RateLimit struct {
 	BurstS float64 `json:"burst_s"`
 }
 
+// VirtualKeys 是「用户专属虚拟 key」的 introspection 配置（REQ-20261205-008）。
+//
+// ⚠️ 两家独立：FG 只经 HTTP 问 NGAS，⛔ 不访问它的数据库（老宅 2026-12-05）。
+// Enabled=false（默认）⇒ 行为与改造前逐位一致（只走静态 callers）。
+type VirtualKeys struct {
+	Enabled       bool   `json:"enabled"`
+	IntrospectURL string `json:"introspect_url"`
+	TokenEnv      string `json:"token_env"`
+	CacheTTL      string `json:"cache_ttl"`
+	NegCacheTTL   string `json:"neg_cache_ttl"`
+	Timeout       string `json:"timeout"`
+	FailMode      string `json:"fail_mode"`
+}
+
 // CallerKey 是调用方 key 的登记：SHA-256 哈希 + 过期时刻（R-43 / F-36：哈希存储、
 // 可轮换、有过期；⛔ 明文不入配置 —— key_hash 只收 64 位小写 hex，非此形状 = 明文
 // 混入，启动报错）。ExpiresAt 必填且必须是未来时刻（⛔ 永不过期；过期登记 = 配置
@@ -189,6 +203,8 @@ type Registry struct {
 	Callers []Caller
 	// CredentialRateLimits 是上游令牌池的契约配额登记（多 key：per_key / shared / key_limits）。
 	CredentialRateLimits []CredentialRateLimit
+	// VirtualKeys 是虚拟 key introspection 配置（Enabled=false ⇒ 不启用）。
+	VirtualKeys VirtualKeys
 
 	endpoints   []Endpoint             // 确定性排序后的全量端点
 	byModel     map[string][]*Endpoint // model 别名 → 候选端点（同 endpoints 排序）
@@ -205,6 +221,7 @@ type fileWire struct {
 	FallbackChains       map[string][]string   `json:"fallback_chains"`
 	Callers              []Caller              `json:"callers"`
 	CredentialRateLimits []CredentialRateLimit `json:"credential_rate_limits"`
+	VirtualKeys          *VirtualKeys          `json:"virtual_keys,omitempty"`
 }
 
 // EmbeddingEndpoint 是 /v1/embeddings 的独立路由表（2026-11-30）：
@@ -273,6 +290,13 @@ func Load(path string) (*Registry, error) {
 		byModel:        make(map[string][]*Endpoint, len(doc.Endpoints)),
 		embeddings:     make([]EmbeddingEndpoint, 0, len(doc.Embeddings)),
 		byEmbedding:    make(map[string]*EmbeddingEndpoint, len(doc.Embeddings)),
+	}
+
+	if doc.VirtualKeys != nil {
+		if err := validateVirtualKeys(path, *doc.VirtualKeys); err != nil {
+			return nil, err
+		}
+		r.VirtualKeys = *doc.VirtualKeys
 	}
 
 	seen := make(map[string]bool, len(doc.Endpoints))
@@ -625,4 +649,36 @@ func (r *Registry) ListEmbeddings() []EmbeddingEndpoint {
 	copy(out, r.embeddings)
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// validateVirtualKeys 校验虚拟 key 配置（enabled=true 时各字段必须可用）。
+func validateVirtualKeys(path string, vk VirtualKeys) error {
+	if !vk.Enabled {
+		return nil
+	}
+	if vk.IntrospectURL == "" {
+		return fmt.Errorf("registry: 配置 %s 自检失败：virtual_keys.enabled 但 introspect_url 为空", path)
+	}
+	if !strings.HasPrefix(vk.IntrospectURL, "http://") && !strings.HasPrefix(vk.IntrospectURL, "https://") {
+		return fmt.Errorf("registry: 配置 %s 自检失败：introspect_url 必须是 http(s) 地址: %q", path, vk.IntrospectURL)
+	}
+	if vk.TokenEnv == "" {
+		return fmt.Errorf("registry: 配置 %s 自检失败：virtual_keys.enabled 但 token_env 为空（服务令牌从环境读）", path)
+	}
+	for name, raw := range map[string]string{
+		"cache_ttl": vk.CacheTTL, "neg_cache_ttl": vk.NegCacheTTL, "timeout": vk.Timeout,
+	} {
+		if raw == "" {
+			continue
+		}
+		if _, err := time.ParseDuration(raw); err != nil {
+			return fmt.Errorf("registry: 配置 %s 自检失败：virtual_keys.%s 不是合法时长 %q: %w", path, name, raw, err)
+		}
+	}
+	switch vk.FailMode {
+	case "", "closed", "open":
+	default:
+		return fmt.Errorf("registry: 配置 %s 自检失败：virtual_keys.fail_mode = %q（只允许 closed/open）", path, vk.FailMode)
+	}
+	return nil
 }
