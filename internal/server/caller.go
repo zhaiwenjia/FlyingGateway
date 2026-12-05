@@ -252,17 +252,15 @@ func (c *callerAuth) wrap(next http.HandlerFunc) http.HandlerFunc {
 // scopeCheck 是 scope 三闸（R-43）：允许的模型集 / 端点集 / token 预算。
 // 返回拒绝原因（空 = 全过）；token 预算按调用方累计（Allow 预占、finalizeExec 记实际）。
 func (e *callerEntry) scopeCheck(model, endpoint string, est int64) string {
-	// ⚠️ 2026-12-05 复核 P0：虚拟 caller 的 scope 来自 introspection，本阶段
-	// `scope` 为空（占位）⇒ **空 = 不限制**（与 SDD「空=全放行」一致）。
-	// 静态 caller 的 models/endpoints 被 registry 强制非空，所以空只会来自虚拟 key。
-	unrestricted := len(e.scope.Models) == 0 && len(e.scope.Endpoints) == 0
-	if !unrestricted {
-		if !slices.Contains(e.scope.Models, model) {
-			return fmt.Sprintf("model out of scope: %s", model)
-		}
-		if !slices.Contains(e.scope.Endpoints, endpoint) {
-			return fmt.Sprintf("endpoint out of scope: %s", endpoint)
-		}
+	// ⚠️ 2026-12-05 复核 P0 + P2：**按轴判空** —— 某轴为空 = 该轴不限制
+	//（虚拟 caller 的占位语义，SDD「空=全放行」）；非空才按白名单拒。
+	// 不能要求两轴同时为空：将来只填 `scope.models` 时，空 `Endpoints` 会把
+	// 所有端点闸全拒（复核 P2-2 实测的坑）。
+	if len(e.scope.Models) > 0 && !slices.Contains(e.scope.Models, model) {
+		return fmt.Sprintf("model out of scope: %s", model)
+	}
+	if len(e.scope.Endpoints) > 0 && !slices.Contains(e.scope.Endpoints, endpoint) {
+		return fmt.Sprintf("endpoint out of scope: %s", endpoint)
 	}
 	if e.budget != nil {
 		if err := e.budget.Allow(e.name, est); err != nil {
