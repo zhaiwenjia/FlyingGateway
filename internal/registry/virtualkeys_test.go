@@ -64,6 +64,14 @@ func TestVirtualKeysRejectsBadFailMode(t *testing.T) {
 	}
 }
 
+func TestVirtualKeysRejectsOpenFailMode(t *testing.T) {
+	// 2026-12-05 老宅否决 open：NGAS 不可达时放行 = 任意 ngk_* 白嫖网关。
+	path := withVirtualKeys(t, `{"enabled": true, "introspect_url": "http://x/i", "token_env": "T", "fail_mode": "open"}`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "fail_mode") {
+		t.Fatalf("err = %v, want fail_mode 报错（open 已禁用）", err)
+	}
+}
+
 func TestVirtualKeysValidConfigLoads(t *testing.T) {
 	path := withVirtualKeys(t, `{"enabled": true, "introspect_url": "http://127.0.0.1:8899/internal/virtual-keys/introspect", "token_env": "FG_INTROSPECT_TOKEN", "cache_ttl": "5s", "neg_cache_ttl": "30s", "timeout": "300ms", "fail_mode": "closed"}`)
 	reg, err := Load(path)

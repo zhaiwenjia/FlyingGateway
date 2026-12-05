@@ -675,10 +675,13 @@ func validateVirtualKeys(path string, vk VirtualKeys) error {
 			return fmt.Errorf("registry: 配置 %s 自检失败：virtual_keys.%s 不是合法时长 %q: %w", path, name, raw, err)
 		}
 	}
+	// ⚠️ 2026-12-05 老宅否决 `open`：NGAS 不可达时放行 = 任意 `ngk_*` 都能白嫖网关，
+	// 且绕开「每用户 key + 余额/权限归因」的目标 ⇒ 只允许 fail-closed。
+	// `open` 写进配置会在**加载期**直接报错，不给线上留「以为开了降级」的错觉。
 	switch vk.FailMode {
-	case "", "closed", "open":
+	case "", "closed":
 	default:
-		return fmt.Errorf("registry: 配置 %s 自检失败：virtual_keys.fail_mode = %q（只允许 closed/open）", path, vk.FailMode)
+		return fmt.Errorf("registry: 配置 %s 自检失败：virtual_keys.fail_mode = %q（只允许 closed；open 会放行未验证调用方，已禁用）", path, vk.FailMode)
 	}
 	return nil
 }
