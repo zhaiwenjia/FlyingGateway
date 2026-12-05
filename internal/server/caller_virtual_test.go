@@ -131,3 +131,24 @@ func TestDisabledIntrospectKeepsOpenMode(t *testing.T) {
 		t.Fatalf("status = %d, want 200（开放模式行为不变）", rec.Code)
 	}
 }
+
+// 复核 P0 回归锁：虚拟 caller 的 scope 为空（占位）时，scope 闸必须**放行**。
+// 修前实测：`scopeCheck` 用空切片 `slices.Contains` 恒 false ⇒ 所有 chat 请求 403。
+func TestEmptyScopeIsUnrestricted(t *testing.T) {
+	e := &callerEntry{name: "user:alice"}
+	if got := e.scopeCheck("any-model", "any-endpoint", 1); got != "" {
+		t.Fatalf("空 scope 应放行，got %q", got)
+	}
+	if !e.allowsEndpoint("any-endpoint") {
+		t.Fatal("空 endpoints 应允许任意降级目标")
+	}
+
+	// 反向锁：填了 models 就必须按白名单拒（别把「空=不限制」写成「永远不限制」）。
+	e2 := &callerEntry{name: "user:bob", scope: registry.CallerScope{Models: []string{"m1"}, Endpoints: []string{"e1"}}}
+	if got := e2.scopeCheck("m2", "e1", 1); got == "" {
+		t.Fatal("非白名单 model 必须被拒")
+	}
+	if got := e2.scopeCheck("m1", "e2", 1); got == "" {
+		t.Fatal("非白名单 endpoint 必须被拒")
+	}
+}
