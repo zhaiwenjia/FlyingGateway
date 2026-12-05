@@ -257,7 +257,11 @@ func (e *callerEntry) scopeCheck(model, endpoint string, est int64) string {
 	// 不能要求两轴同时为空：将来只填 `scope.models` 时，空 `Endpoints` 会把
 	// 所有端点闸全拒（复核 P2-2 实测的坑）。
 	if len(e.scope.Models) > 0 && !slices.Contains(e.scope.Models, model) {
-		return fmt.Sprintf("model out of scope: %s", model)
+		// 带出允许列表：审计与 403 body 都能直接看出「该用户能用什么」。
+		// ⚠️ 只回给 caller 自己的权限，不泄露其他调用方。
+		return fmt.Sprintf(
+			"model out of scope: %s (allowed: %s)", model, strings.Join(e.scope.Models, ","),
+		)
 	}
 	if len(e.scope.Endpoints) > 0 && !slices.Contains(e.scope.Endpoints, endpoint) {
 		return fmt.Sprintf("endpoint out of scope: %s", endpoint)

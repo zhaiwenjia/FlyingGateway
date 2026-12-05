@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -150,6 +151,11 @@ func TestEmptyScopeIsUnrestricted(t *testing.T) {
 	}
 	if got := e3.scopeCheck("m2", "any-endpoint", 1); got == "" {
 		t.Fatal("models 未命中必须拒")
+	}
+
+	// 可观测性：拒绝原因要带出允许列表（审计与 403 body 共用这个字符串）。
+	if got := e3.scopeCheck("m2", "any-endpoint", 1); !strings.Contains(got, "allowed: m1") {
+		t.Fatalf("拒绝原因应带 allowed 列表，got %q", got)
 	}
 
 	// P2-3 反向锁：endpoints 非空时 allowsEndpoint 必须按白名单（变异成恒 true 会红）。
