@@ -24,6 +24,7 @@ import (
 
 	"github.com/zhaiwenjia/FlyingGateway/internal/core"
 	"github.com/zhaiwenjia/FlyingGateway/internal/cost"
+	"github.com/zhaiwenjia/FlyingGateway/internal/introspect"
 	"github.com/zhaiwenjia/FlyingGateway/internal/policy"
 	"github.com/zhaiwenjia/FlyingGateway/internal/registry"
 	"github.com/zhaiwenjia/FlyingGateway/internal/share"
@@ -293,6 +294,19 @@ func New(opts Options) (*Server, error) {
 	s.pools = newPoolManager(opts.UpstreamBucketCapacity, opts.UpstreamBucketRefill, opts.RateLimitCooldown, poolLim, opts.Share, onShareError)
 	// 调用方校验面（registry callers 单源）：哈希 key + 过期 + scope + 配额随登记构造。
 	s.callers = newCallerAuth(opts.Registry.Callers, s.logger, opts.Share, onShareError)
+	// 用户专属虚拟 key（REQ-20261205-008）：enabled 时才建 introspection 客户端。
+	// ⚠️ 两家独立：只经 HTTP 问 NGAS，⛔ 不访问它的数据库；enabled=false 时行为逐位不变。
+	if vk := opts.Registry.VirtualKeys; vk.Enabled {
+		token := os.Getenv(vk.TokenEnv)
+		if token == "" {
+			return nil, fmt.Errorf("server: virtual_keys.enabled 但环境变量 %s 为空（FG 的服务令牌）", vk.TokenEnv)
+		}
+		timeout, _ := time.ParseDuration(vk.Timeout) // Load 已校验；空串 ⇒ 0 ⇒ 用默认 300ms
+		ttl, _ := time.ParseDuration(vk.CacheTTL)
+		neg, _ := time.ParseDuration(vk.NegCacheTTL)
+		client := introspect.New(vk.IntrospectURL, token, timeout)
+		s.callers.SetIntrospector(introspect.NewCache(client, ttl, neg, 0))
+	}
 	// 端点熔断器（统一 SDD 7.3）：逐端点按注册表 breaker 配置构造（缺省 = 默认 5/30s/1）。
 	s.breakers = make(map[string]*EndpointBreaker, len(opts.Registry.List()))
 	for _, ep := range opts.Registry.List() {

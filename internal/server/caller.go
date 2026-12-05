@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/zhaiwenjia/FlyingGateway/internal/core"
+	"github.com/zhaiwenjia/FlyingGateway/internal/introspect"
 	"github.com/zhaiwenjia/FlyingGateway/internal/policy"
 	"github.com/zhaiwenjia/FlyingGateway/internal/registry"
 	"github.com/zhaiwenjia/FlyingGateway/internal/share"
@@ -88,6 +90,9 @@ func (e *callerEntry) release() {
 type callerAuth struct {
 	entries []*callerEntry
 	logger  *slog.Logger
+	// intro 是 NGAS 虚拟 key 的 introspection 客户端（nil = 未启用）。
+	// ⚠️ 两家独立：FG 只经 HTTP 问 NGAS，⛔ 不访问它的数据库。
+	intro introspector
 }
 
 // newCallerAuth 从注册表 callers 构造鉴权面（callers 为空 ⇒ 开放模式，向后兼容
@@ -125,7 +130,16 @@ func newCallerAuth(callers []registry.Caller, logger *slog.Logger, store share.S
 }
 
 // enabled 返回是否启用调用方鉴权。
-func (c *callerAuth) enabled() bool { return len(c.entries) > 0 }
+// 静态 callers 为空但启用了虚拟 key introspect 时同样要鉴权。
+func (c *callerAuth) enabled() bool { return len(c.entries) > 0 || c.intro != nil }
+
+// introspector 是 Client / Cache 共有的最小接口（都实现 Lookup）。
+type introspector interface {
+	Lookup(ctx context.Context, key string) (introspect.Result, error)
+}
+
+// SetIntrospector 启用虚拟 key 校验（nil = 关闭，行为与改造前逐位一致）。
+func (c *callerAuth) SetIntrospector(x introspector) { c.intro = x }
 
 // authenticate 校验 Bearer key：SHA-256 哈希 + 常量时间比对 + 过期判定。
 // 返回 (entry, denyReason)；denyReason 非空 = 拒，仅供审计与内部归因 ——
@@ -159,9 +173,39 @@ func (c *callerAuth) authenticate(r *http.Request) (*callerEntry, string) {
 		if matchedExpired {
 			return nil, "expired_key"
 		}
+		entry, deny := c.introspectVirtual(r.Context(), key)
+		if entry != nil {
+			return entry, ""
+		}
+		if deny != "" {
+			return nil, deny
+		}
 		return nil, "invalid_key"
 	}
 	return matched, ""
+}
+
+// introspectVirtual 在静态登记未命中时问 NGAS（AC-7）。
+// 返回 (entry, "") 表示命中；(nil, "") 表示确定无效（NGAS 说 active=false）；
+// (nil, reason) 表示依赖不可用或服务令牌错（由 wrap 记为 deny）。
+func (c *callerAuth) introspectVirtual(ctx context.Context, key string) (*callerEntry, string) {
+	if c.intro == nil {
+		return nil, ""
+	}
+	res, err := c.intro.Lookup(ctx, key)
+	if err != nil {
+		if errors.Is(err, introspect.ErrUnauthorized) {
+			return nil, "introspect_token_rejected"
+		}
+		return nil, "introspect_unavailable"
+	}
+	if !res.Active {
+		return nil, ""
+	}
+	return &callerEntry{
+		name:  "user:" + res.UserID,
+		scope: registry.CallerScope{Models: res.Scope.Models},
+	}, ""
 }
 
 // audit 记校验判定四元组（R-43 / R-46）：caller / route / decision / correlation-id。
