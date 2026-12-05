@@ -143,6 +143,24 @@ func TestEmptyScopeIsUnrestricted(t *testing.T) {
 		t.Fatal("空 endpoints 应允许任意降级目标")
 	}
 
+	// P2-2 回归：只填 models、endpoints 为空 ⇒ model 按白名单、endpoint 不限制。
+	e3 := &callerEntry{name: "user:carol", scope: registry.CallerScope{Models: []string{"m1"}}}
+	if got := e3.scopeCheck("m1", "any-endpoint", 1); got != "" {
+		t.Fatalf("models 命中 + endpoints 空应放行，got %q", got)
+	}
+	if got := e3.scopeCheck("m2", "any-endpoint", 1); got == "" {
+		t.Fatal("models 未命中必须拒")
+	}
+
+	// P2-3 反向锁：endpoints 非空时 allowsEndpoint 必须按白名单（变异成恒 true 会红）。
+	e4 := &callerEntry{name: "user:dave", scope: registry.CallerScope{Endpoints: []string{"e1"}}}
+	if e4.allowsEndpoint("e2") {
+		t.Fatal("endpoints 非空时，不在白名单的降级目标必须被拒")
+	}
+	if !e4.allowsEndpoint("e1") {
+		t.Fatal("白名单内的降级目标应允许")
+	}
+
 	// 反向锁：填了 models 就必须按白名单拒（别把「空=不限制」写成「永远不限制」）。
 	e2 := &callerEntry{name: "user:bob", scope: registry.CallerScope{Models: []string{"m1"}, Endpoints: []string{"e1"}}}
 	if got := e2.scopeCheck("m2", "e1", 1); got == "" {
