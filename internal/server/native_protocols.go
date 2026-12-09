@@ -36,6 +36,19 @@ var responsesFlavor = nativeFlavor{
 		}
 		return usageFromPath(b, "response", "usage")
 	},
+	// 费用：非流式写顶层 usage；流式只写终态事件（它带全量用量）。
+	// ⚠️ 只写「最后一个携带 usage 的事件」：在 response.created 上写会把 0 费用
+	// 先发给调用方，后续还得再改一次 —— 同一字段一次写对。
+	costPath: func(data []byte, stream bool) []string {
+		if !stream {
+			return []string{"usage", "cost_yuan"}
+		}
+		switch eventTypeOf(data) {
+		case "response.completed", "response.incomplete":
+			return []string{"response", "usage", "cost_yuan"}
+		}
+		return nil
+	},
 	// 错误分类与 /v1/* 原口径一致：401/403 归 auth（鉴权/授权拒绝），5xx 归 upstream_error，
 	// 其余归 invalid_request —— 调用方按 type 分流处置，分类漂移会让重试策略跟着错。
 	errOut: func(w http.ResponseWriter, status int, code, message string) {
@@ -68,6 +81,17 @@ var messagesFlavor = nativeFlavor{
 			return raw
 		}
 		return usageFromPath(b, "message", "usage")
+	},
+	// 费用：非流式写顶层 usage；流式写在 message_delta（终值帧）的 usage 上。
+	// ⚠️ message_start 的 usage 只有输入侧、output 还不完整 ⇒ 不在那里写。
+	costPath: func(data []byte, stream bool) []string {
+		if !stream {
+			return []string{"usage", "cost_yuan"}
+		}
+		if eventTypeOf(data) == "message_delta" {
+			return []string{"usage", "cost_yuan"}
+		}
+		return nil
 	},
 	errOut: writeAnthropicError,
 }
