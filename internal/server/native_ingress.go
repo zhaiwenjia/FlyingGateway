@@ -461,14 +461,19 @@ func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *ht
 			// ⚠️【修复 2026-12-09】已取消就绝不能再转发（SC-4：tokens_after_cancel 必须为 0）。
 			// 现象：countContent 认对 Responses 事件后，SC-4 实测取消后仍收到 1 个内容分片。
 			// 根因：取消检查在循环尾部，而写动作在检查之前 —— 取消生效后仍会多写一帧。
-			if !clientGone && !h.isCancelPending() && !h.isCancelled() {
-				if _, werr := w.Write(line); werr != nil {
-					h.trigger(reasonClientDisconnect, false)
-					clientGone = true
-				} else {
-					flush(w)
-					// 每转发一帧都要记数：SC-4 断言「取消点前已转发帧」，取消后必须为 0。
-					h.noteFrameForwarded(int64((len(line) + 1) / 2))
+			// ⚠️【修复 2026-12-09】可转发判定与「这一帧算不算取消后转发」必须同源：
+			// 见 execHandle.beginForward 的完整四段说明（现象 / 根因 / 取舍 / 不修的后果）。
+			// 一句话：分两次读状态会让检测前发出的帧被记账成检测后转发。
+			if !clientGone {
+				if allow, afterCancel := h.beginForward(); allow {
+					if _, werr := w.Write(line); werr != nil {
+						h.trigger(reasonClientDisconnect, false)
+						clientGone = true
+					} else {
+						flush(w)
+						// 每转发一帧都要记数：SC-4 断言「取消点前已转发帧」，取消后必须为 0。
+						h.noteFrameForwarded(int64((len(line)+1)/2), afterCancel)
+					}
 				}
 			}
 			// ⚠️【修复 2026-12-09】必须识别协议终态事件并主动收口。
