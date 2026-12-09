@@ -105,7 +105,9 @@ func TestResponsesNonStreamCostInBodyMatchesHeader(t *testing.T) {
 	if got, want := resp.Header.Get("X-Gateway-Cost-CNY"), "0.003000"; got != want {
 		t.Fatalf("响应头费用 = %q，期望 %q", got, want)
 	}
-	if got := usageCostOf(t, body, "usage", "cost_yuan"); got != "0.003000" {
+	got := usageCostOf(t, body, "usage", "cost_yuan")
+	t.Logf("非流式：头=%s body.usage.cost_yuan=%s", resp.Header.Get("X-Gateway-Cost-CNY"), got)
+	if got != "0.003000" {
 		t.Fatalf("body usage.cost_yuan = %q，期望 0.003000（%s）", got, body)
 	}
 	if resp.ContentLength != int64(len(body)) {
@@ -133,7 +135,9 @@ func TestResponsesStreamCostEqualsNonStream(t *testing.T) {
 			continue
 		}
 		found = true
-		if got := usageCostOf(t, mustJSON(t, data["response"]), "usage", "cost_yuan"); got != "0.003000" {
+		got := usageCostOf(t, mustJSON(t, data["response"]), "usage", "cost_yuan")
+		t.Logf("流式终态：response.usage.cost_yuan=%s（与非流式 0.003000 比较）", got)
+		if got != "0.003000" {
 			t.Fatalf("流式终态 response.usage.cost_yuan = %q，期望 0.003000（与非流式同值）", got)
 		}
 	}
@@ -178,7 +182,9 @@ func TestMessagesStreamCostMergesInputAndOutput(t *testing.T) {
 		}
 		found = true
 		// 输入来自 message_start、输出来自 message_delta ⇒ 合并后才是 0.003。
-		if got := usageCostOf(t, mustJSON(t, data), "usage", "cost_yuan"); got != "0.003000" {
+		got := usageCostOf(t, mustJSON(t, data), "usage", "cost_yuan")
+		t.Logf("Messages 流式：message_delta usage.cost_yuan=%s（输入 1000 + 输出 500）", got)
+		if got != "0.003000" {
 			t.Fatalf("message_delta usage.cost_yuan = %q，期望 0.003000（输入 1000 + 输出 500）", got)
 		}
 	}
@@ -201,7 +207,9 @@ func TestGeminiNonStreamAndStreamCost(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("状态码期望 200，实际 %d（%s）", resp.StatusCode, body)
 	}
-	if got := usageCostOf(t, body, "usageMetadata", "cost_yuan"); got != "0.003000" {
+	got := usageCostOf(t, body, "usageMetadata", "cost_yuan")
+	t.Logf("Gemini 非流式：usageMetadata.cost_yuan=%s", got)
+	if got != "0.003000" {
 		t.Fatalf("Gemini body usageMetadata.cost_yuan = %q，期望 0.003000（%s）", got, body)
 	}
 
@@ -221,6 +229,7 @@ func TestGeminiNonStreamAndStreamCost(t *testing.T) {
 			}
 		}
 	}
+	t.Logf("Gemini 流式最后一帧：usageMetadata.cost_yuan=%s（与非流式 0.003000 比较）", last)
 	if last != "0.003000" {
 		t.Fatalf("Gemini 流式最后一帧 cost_yuan = %q，期望 0.003000（%s）", last, streamBody)
 	}
