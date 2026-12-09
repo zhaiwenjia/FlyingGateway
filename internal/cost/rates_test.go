@@ -335,14 +335,14 @@ func TestLoadRatesReconcileOllama(t *testing.T) {
 	}
 }
 
-// TestLoadRatesRowCount 钉住费率表行数与字段结构：11 张表 25 个数据行
+// TestLoadRatesRowCount 钉住费率表行数与字段结构：11 张表 27 个数据行
 // （DeepSeek 2 + OpenAI 4 + Anthropic 4（haiku >100K 档行 2026-11-21 移除）+ Gemini 4 + Kimi 1 + 智谱 2 +
-// MiniMax 1 + Grok 1 + Qwen 3 + MiMo 2 + Ollama 1），命中 / 写入字段分列互不共用。
+// MiniMax 2 + Grok 1 + Qwen 4 + MiMo 2 + Ollama 1；2026-12-08 新增 qwen4-max / MiniMax-M4），命中 / 写入字段分列互不共用。
 // 手动复核：export PATH="/opt/homebrew/bin:$PATH" && go test ./internal/cost/ -run TestLoadRatesRowCount -v
 func TestLoadRatesRowCount(t *testing.T) {
 	rs := loadTestRates(t)
-	if len(rs.rows) != 25 {
-		t.Fatalf("费率行数 = %d，期望 25（SDD 5.4 十一张表数据行合计）", len(rs.rows))
+	if len(rs.rows) != 27 {
+		t.Fatalf("费率行数 = %d，期望 27（SDD 5.4 十一张表数据行合计 + 2026-12-08 新增 2 行）", len(rs.rows))
 	}
 	// 缓存命中 / 写入分列：qwen3.8-27b 三个字段值互不相同 ⇒ 不是同一个字段记三个名字
 	r := rs.Lookup("qwen3.8-27b")

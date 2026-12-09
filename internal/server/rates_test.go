@@ -5,7 +5,6 @@ package server
 
 import (
 	"encoding/json"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -35,21 +34,19 @@ func loadTestRates(t *testing.T) *cost.Rates {
 	return rs
 }
 
-func TestRateItemMicrosConversion(t *testing.T) {
+func TestRateItemYuanConversion(t *testing.T) {
 	rs := loadTestRates(t)
 	rate := rs.Lookup("deepseek-flash")
 	if rate == nil {
 		t.Skip("真实费率表里没有 deepseek-flash（数据变动），本用例依赖该行")
 	}
 	item := rateItemOf(rate)
-	// deepseek-flash: input 1.0 元/1M ⇒ 1_000_000 微元/1M tokens
-	wantInput := int64(math.Round(rate.InputPriceCNY * 1e6))
-	wantOutput := int64(math.Round(rate.OutputPriceCNY * 1e6))
-	if item.InputMicrosPerMTok != wantInput {
-		t.Fatalf("输入单价换算错：want %d got %d", wantInput, item.InputMicrosPerMTok)
+	// 对外单位是元 / 1M tokens：原值透传，不做 1e6 换算。
+	if item.InputCNYPerMTok != rate.InputPriceCNY {
+		t.Fatalf("输入单价应原值透传：want %v got %v", rate.InputPriceCNY, item.InputCNYPerMTok)
 	}
-	if item.OutputMicrosPerMTok != wantOutput {
-		t.Fatalf("输出单价换算错：want %d got %d", wantOutput, item.OutputMicrosPerMTok)
+	if item.OutputCNYPerMTok != rate.OutputPriceCNY {
+		t.Fatalf("输出单价应原值透传：want %v got %v", rate.OutputPriceCNY, item.OutputCNYPerMTok)
 	}
 	if item.Model != "deepseek-flash" {
 		t.Fatalf("模型名应逐字保留，实得 %q", item.Model)
@@ -68,8 +65,8 @@ func TestRateItemPeakAndCache(t *testing.T) {
 	}
 	item := rateItemOf(rate)
 	// 取两档里**较高**的一档：预扣要保守，低估会让余额被击穿。
-	if item.CacheReadMicrosPerMTok != 10000 {
-		t.Fatalf("缓存读单价应取较高档 10000，实得 %d", item.CacheReadMicrosPerMTok)
+	if item.CacheReadCNYPerMTok != 0.01 {
+		t.Fatalf("缓存读单价应取较高档 0.01，实得 %v", item.CacheReadCNYPerMTok)
 	}
 	if item.PeakMultiplier != 2 {
 		t.Fatalf("峰时倍率丢失：%v", item.PeakMultiplier)
@@ -110,7 +107,7 @@ func TestHandleRates(t *testing.T) {
 		if rate == nil {
 			t.Fatalf("下发了费率表里没有的模型: %s", m.Model)
 		}
-		if m.OutputMicrosPerMTok != int64(math.Round(rate.OutputPriceCNY*1e6)) {
+		if m.OutputCNYPerMTok != rate.OutputPriceCNY {
 			t.Fatalf("%s 输出单价换算不符", m.Model)
 		}
 	}

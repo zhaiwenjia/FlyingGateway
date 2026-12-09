@@ -4,9 +4,10 @@
     {
       "name": "primary",
       "base_url": "https://api.openai.com/v1",
-      "model": "gpt-6-luna",
+      "model": "OpenAI/GPT-6-Luna",
       "upstream_model": "gpt-6-luna",
       "provider_name": "openai",
+      "protocol": "responses",
       "context_window": 1050000,
       "max_output_tokens": 128000,
       "capabilities": {
@@ -33,9 +34,10 @@
     {
       "name": "backup",
       "base_url": "https://api.deepseek.com/v1",
-      "model": "gpt-6-luna",
+      "model": "OpenAI/GPT-6-Luna",
       "upstream_model": "deepseek-flash",
       "provider_name": "deepseek",
+      "protocol": "responses",
       "context_window": 1048576,
       "max_output_tokens": 393216,
       "capabilities": {
@@ -50,9 +52,10 @@
     {
       "name": "local",
       "base_url": "http://127.0.0.1:8000/v1",
-      "model": "gpt-6-luna",
+      "model": "OpenAI/GPT-6-Luna",
       "upstream_model": "mimo-v2.6-flash",
       "provider_name": "xiaomi",
+      "protocol": "responses",
       "context_window": 1048576,
       "max_output_tokens": 131072,
       "capabilities": {
@@ -67,9 +70,10 @@
     {
       "name": "large-context",
       "base_url": "https://api.deepseek.com/v1",
-      "model": "deepseek-flash",
+      "model": "DeepSeek/DeepSeek-V4.1-Flash",
       "upstream_model": "deepseek-flash",
       "provider_name": "deepseek",
+      "protocol": "responses",
       "context_window": 1048576,
       "max_output_tokens": 393216,
       "capabilities": {
@@ -82,29 +86,6 @@
       "priority": 0
     }
   ],
-  "fallback_chains": {
-    "general": [
-      "backup",
-      "local"
-    ],
-    "context_window": [
-      "large-context"
-    ],
-    "content_policy": [
-      "backup"
-    ],
-    "rate_limit": [
-      "backup",
-      "local"
-    ],
-    "timeout": [
-      "backup"
-    ],
-    "upstream_error": [
-      "backup",
-      "local"
-    ]
-  },
   "callers": [
     {
       "name": "frontend",
@@ -116,8 +97,8 @@
       ],
       "scope": {
         "models": [
-          "gpt-6-luna",
-          "deepseek-flash"
+          "OpenAI/GPT-6-Luna",
+          "DeepSeek/DeepSeek-V4.1-Flash"
         ],
         "endpoints": [
           "primary",
@@ -131,8 +112,7 @@
         "burst_s": 10
       }
     }
-  ]
-  ,
+  ],
   "embeddings": [
     {
       "name": "local-embed",

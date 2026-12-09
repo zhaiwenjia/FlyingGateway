@@ -11,6 +11,7 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -71,14 +72,14 @@ func Test429WaitFieldOnRateLimit(t *testing.T) {
 		},
 	})
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
-	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`
+	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_output_tokens":10}`
 	auth := map[string]string{"Authorization": "Bearer ck-concwait"}
-	resp := e.postJSON("/v1/chat/completions", body, auth)
+	resp := e.postJSON("/v1/responses", body, auth)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("首发 = %d, 期望 200", resp.StatusCode)
 	}
-	readBody(t, resp)
-	resp2 := e.postJSON("/v1/chat/completions", body, auth)
+	_, _ = io.ReadAll(resp.Body)
+	resp2 := e.postJSON("/v1/responses", body, auth)
 	if resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("第二发 = %d, 期望 429（契约桶扣穿）", resp2.StatusCode)
 	}

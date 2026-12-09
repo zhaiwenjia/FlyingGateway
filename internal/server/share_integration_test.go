@@ -102,7 +102,7 @@ func TestSharedCallerLimitAcrossServers(t *testing.T) {
 	body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":8}`
 	post := func(ts *httptest.Server) *http.Response {
 		t.Helper()
-		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions", strings.NewReader(body))
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/responses", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer caller-key-rl-"+uniq)
 		resp, err := http.DefaultClient.Do(req)

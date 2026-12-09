@@ -20,16 +20,13 @@ import (
 )
 
 // writeRegistryFile 把端点规格写成注册表 JSON 到指定路径（热加载测试用）。
-func writeRegistryFile(t *testing.T, path string, eps []epSpec, chains map[string][]string) {
+func writeRegistryFile(t *testing.T, path string, eps []epSpec, _ map[string][]string) {
 	t.Helper()
 	epsWire := make([]map[string]any, 0, len(eps))
 	for _, e := range eps {
 		epsWire = append(epsWire, e.toWire())
 	}
 	cfg := map[string]any{"strategy": "priority", "endpoints": epsWire}
-	if chains != nil {
-		cfg["fallback_chains"] = chains
-	}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("序列化失败: %v", err)
@@ -87,9 +84,6 @@ func TestReloadSwapsConfig(t *testing.T) {
 	}
 	if got := srv.curReg().List()[0].TimeoutS; got != 9 {
 		t.Fatalf("热更后 timeout_s = %v，期望 9", got)
-	}
-	if _, ok := srv.curReg().FallbackChains["general"]; !ok {
-		t.Fatal("fallback_chains 应随热加载生效")
 	}
 }
 

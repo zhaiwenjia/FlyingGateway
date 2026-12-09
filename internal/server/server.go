@@ -2,7 +2,9 @@
 // 作者: Zhai Wenjia
 
 // Package server 是服务装配层（统一 SDD 2.1 ① 入口层）：
-// 数据面双入口（/v1/chat/completions、/v1/responses）+ /v1/models + /health + /v1/cancel，
+// 数据面入口（/v1/chat/completions、/v1/responses、/v1/messages，以及透传形的
+// /v1beta/models/{model}:generateContent|streamGenerateContent）+ /v1/models +
+// /health + /v1/cancel，
 // 管理面（/admin/endpoints、/admin/health、/admin/credential-pools、/metrics）默认关闭、
 // 显式开启 + 强制鉴权 + 只绑内网。
 // 执行与取消见 execute.go / cancel.go。
@@ -331,9 +333,13 @@ func New(opts Options) (*Server, error) {
 // /v1/* 经调用方鉴权（注册表 callers 非空时强制）；/health 保持开放（存活探针）。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", s.callers.wrap(s.handleChatCompletions))
-	mux.HandleFunc("POST /v1/responses", s.callers.wrap(s.handleResponses))
-	mux.HandleFunc("POST /v1/messages", s.callers.wrap(s.handleMessages))
+	// Responses / Messages 原生透传（不经翻译 IR）：只改请求体的 model，其余逐字转发。
+	mux.HandleFunc("POST /v1/responses", s.callers.wrap(s.handleResponsesIngress))
+	mux.HandleFunc("POST /v1/messages", s.callers.wrap(s.handleMessagesIngress))
+	// Gemini 原生入口（透传，不经翻译 IR）：路径由 google-genai 固定为
+	// /v1beta/models/{model}:generateContent（或 :streamGenerateContent?alt=sse）。
+	// 见 gemini_ingress.go 的路径契约说明。
+	mux.HandleFunc("POST /v1beta/models/{rest...}", s.callers.wrap(s.handleGeminiIngress))
 	mux.HandleFunc("POST /v1/embeddings", s.callers.wrap(s.handleEmbeddings))
 	mux.HandleFunc("GET /v1/models", s.callers.wrap(s.handleModels))
 	// 费率下发（2026-11-30）：下游据此算「预扣最坏情况」。只读、与计价同源。

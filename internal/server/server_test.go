@@ -283,13 +283,24 @@ func (f *fakeUpstream) close() { f.srv.Close() }
 // epSpec 是注册表端点项的构造参数（字段名与 registry.Endpoint 的 JSON tag 逐字一致）。
 type epSpec struct {
 	name, base, model, upstreamModel, provider, credRef string
-	ctxWindow, maxOut, priority                         int
-	timeoutS                                            float64
+	// protocol 是上游 API 协议（responses / messages / gemini）；空 ⇒ responses
+	//（既有用例绝大多数走 OpenAI 形，默认值让它们逐字不变）。
+	protocol                    string
+	ctxWindow, maxOut, priority int
+	timeoutS                    float64
 	// 以下为可选配额声明（rate_limit / concurrency_limit / limits_group）。
 	rateLimit        map[string]any
 	concurrencyLimit int64
 	limitsGroup      string
 	breaker          map[string]any
+}
+
+// protocolOrDefault 让未声明 protocol 的用例落到 responses（既有用例逐字不变）。
+func protocolOrDefault(p string) string {
+	if p == "" {
+		return registry.ProtocolResponses
+	}
+	return p
 }
 
 // toWire 转注册表配置行（⛔ 缺任何必备字段 —— 与 9.2 启动校验一致）。
@@ -300,6 +311,7 @@ func (e epSpec) toWire() map[string]any {
 		"model":             e.model,
 		"upstream_model":    e.upstreamModel,
 		"provider_name":     e.provider,
+		"protocol":          protocolOrDefault(e.protocol),
 		"context_window":    e.ctxWindow,
 		"max_output_tokens": e.maxOut,
 		"capabilities": map[string]any{
@@ -337,16 +349,13 @@ func primaryEP(base string) epSpec {
 
 // writeRegistry 写注册表配置并加载（strategy=priority；chains 可空；extraTop 可注入
 // 顶层附加节，如 callers）。
-func writeRegistry(t *testing.T, eps []epSpec, chains map[string][]string, extraTop ...map[string]any) *registry.Registry {
+func writeRegistry(t *testing.T, eps []epSpec, _ map[string][]string, extraTop ...map[string]any) *registry.Registry {
 	t.Helper()
 	epsWire := make([]map[string]any, 0, len(eps))
 	for _, e := range eps {
 		epsWire = append(epsWire, e.toWire())
 	}
 	cfg := map[string]any{"strategy": "priority", "endpoints": epsWire}
-	if chains != nil {
-		cfg["fallback_chains"] = chains
-	}
 	for _, x := range extraTop {
 		for k, v := range x {
 			cfg[k] = v
@@ -560,28 +569,28 @@ func (s *rawStream) nextEvent(t *testing.T) (string, error) {
 	}
 }
 
-// countContent 统计 SSE 事件块里的 chat.completion.chunk 内容分片（delta.content 非空）。
+// countContent 统计 SSE 事件块里的正文分片（非空 delta 计一片）。
+//
+// ⚠️ 2026-12-09：/v1/responses 已改原生透传，正文增量在 Responses 事件
+// （response.output_text.delta 的 delta）里，不再有 chat.completion.chunk。
+// 原先只认 chat 形状 ⇒ 对透传流恒返回 0（TestChatStreamJudgeContract 直接红）；
+// 同时让 SC-4「取消后不得再收到内容分片」变成恒真断言 —— 那条更危险。
 func countContent(blocks []string) int {
 	n := 0
 	for _, b := range blocks {
-		if !strings.Contains(b, "chat.completion.chunk") {
-			continue
-		}
-		var chunk map[string]any
 		for _, line := range strings.Split(b, "\n") {
-			if !strings.HasPrefix(line, "data: ") {
+			payload, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
 				continue
 			}
-			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk); err != nil {
+			var ev map[string]any
+			if json.Unmarshal([]byte(payload), &ev) != nil {
 				continue
 			}
-		}
-		choices, _ := chunk["choices"].([]any)
-		for _, c := range choices {
-			cm, _ := c.(map[string]any)
-			delta, _ := cm["delta"].(map[string]any)
-			if content, _ := delta["content"].(string); content != "" {
-				n++
+			if typ, _ := ev["type"].(string); typ == "response.output_text.delta" {
+				if delta, _ := ev["delta"].(string); delta != "" {
+					n++
+				}
 			}
 		}
 	}
@@ -750,7 +759,7 @@ func TestModelsAuthenticatedContract(t *testing.T) {
 // （统一 SDD 9.1：⛔ 不透传任意模型名）。
 func TestModelNotFoundReturns404(t *testing.T) {
 	e := newEnv(t, func(base string) []epSpec { return []epSpec{primaryEP(base)} }, nil, nil)
-	resp := e.postJSON("/v1/chat/completions", `{"model":"nope","messages":[{"role":"user","content":"hi"}]}`, nil)
+	resp := e.postJSON("/v1/responses", `{"model":"nope","messages":[{"role":"user","content":"hi"}]}`, nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("状态 = %d，期望 404", resp.StatusCode)
 	}

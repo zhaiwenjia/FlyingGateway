@@ -4,7 +4,7 @@
 
 # FlyingGateway
 
-**智能体 LLM 网关** —— 多供应商端点注册、路由与降级、统一计量与治理。
+**智能体 LLM 网关** —— 多供应商端点注册、路由、统一计量与治理。
 
 </div>
 
@@ -22,14 +22,15 @@
   MiniMax、MiMo（xiaomi）、Grok（xai）、Ollama；出站优先 OpenAI SDK Response API
   （Responses 形，Claude 走 Anthropic Messages、Gemini 走原生 SDK），
   usage 逐家归一到统一口径，费用按费率表计量。
-- **路由与降级** —— `priority`（显式有序降级链）/ `round_robin` 两种策略；
-  路由决策可复现（同输入 + 同注册表 + 同配置 ⇒ 同一决策），降级目标不可用时显式报错、
-  不静默换端点。
-- **治理语义** —— 错误九分类与可重试性、降级分账（⛔ 网关不重试，模型调用重试由 harness 系统控制）、
-  端点熔断三态（连续失败熔断冷却、半开探测、熔断期间跳过转降级链）、token 级限流与预算、
+- **路由与熔断** —— `priority`（按 Priority 选端点）/ `round_robin` 两种策略；
+  路由决策可复现（同输入 + 同注册表 + 同配置 ⇒ 同一决策）。模型在请求发出时已确定，
+  FG 不在请求内换模型/端点；失败原样返回，退避/换模型由 NGAS 负责。
+- **治理语义** —— 错误九分类与可重试性（⛔ 网关不重试）、端点熔断三态
+  （连续失败熔断冷却、半开探测、熔断期间直接报错）、token 级限流与预算、
   超时 / 取消 / 上游错误三分、流式逐帧转发与断连检测、显式取消（`/v1/cancel`）。
 - **安全** —— 凭据只从环境变量读（注册表只存来源引用）、日志与轨迹统一脱敏
-  （`[REDACTED:<类型>]`）、出网目标校验（默认禁内网，环回需显式放行）。
+  （`[REDACTED:<类型>]`）、出网目标校验（默认禁内网，环回需显式放行）、
+  数据面非环回强制 TLS（可选 mTLS）、用户级虚拟 key 经 NGAS 内省验证（fail-closed）。
 
 技术栈 **Go 1.27**，核心链路纯标准库（供应商 SDK 仅 3 个官方库）。
 
@@ -48,10 +49,9 @@
 ├ 治理层（policy）─────────────────────────────────────┤
 │ 配额与过载裁决：调用方桶 / 契约桶 / 并发位 / 过载闸     │
 │ → 超限 429 + Retry-After（⛔ 网关不重试，调用方控制）  │
-├ 路由层（registry / routing / breaker）────────────────┤
-│ 注册表选端点（priority 降级链 / round_robin）          │
-│ 熔断三态（连续失败冷却 → 半开探测 → 期间跳过转降级链） │
-│ 七类失败类型 fallback_chains 分链降级                  │
+├ 路由层（registry / breaker）──────────────────────────┤
+│ 注册表选端点（priority / round_robin）                 │
+│ 熔断三态（连续失败冷却 → 半开探测 → 期间直接报错）     │
 ├ 适配层（adapter / stream）───────────────────────────┤
 │ 11 家供应商出站（Responses 形优先；Claude / Gemini 原生）│
 │ 多 key 令牌池选键（per_key / shared / key_limits）     │
@@ -68,7 +68,7 @@
 2. **调用方鉴权** —— `callers` 非空时校验 key（401，三态同形防枚举）与 scope（模型集 / 端点集 / 预算，403 `scope_exceeded`），判定写审计。
 3. **入站校验** —— 模型别名查注册表（404 `model_not_found`）、估算输入 + 输出上限对上下文窗口（400 `context_exceeded`）、护栏（403）、请求体 32 MB（413）。
 4. **配额裁决** —— 按登记的契约桶（`tpm` / `rpm` / `burst_s`）、调用方桶、在途并发位与过载闸逐道判定；超限 429 + `Retry-After`；发起前按 `max_tokens` 预估扣减、收口按实际用量结算。
-5. **路由与熔断** —— `strategy` 选端点；熔断命中时跳过冷却端点转降级链；七类失败类型各走自己的 fallback 链，降级目标不可用显式报错。
+5. **路由与熔断** —— `strategy` 选端点；熔断命中时直接返回 502 `endpoint_cooling`（⛔ 不换端点/模型，降级由 NGAS 负责）。
 6. **出站适配** —— 按 `provider_name` 选适配器出站（同族协议零翻译）、多 key 池先探后扣选键、流式 SSE 逐帧回传。
 7. **计量结算** —— usage 逐家归一（缓存相分列），费率表计费；预估扣减收口退还差额。
 8. **收口观测** —— 错误九分类归一返回、断连检测收口、取消注册表兑现，日志与指标异步批量落出。
@@ -79,7 +79,7 @@
 - **两态热加载** —— `SIGHUP` / `POST /admin/reload` 先校验后原子替换：费率表与路由参数可热更；端点增删与运行时组件（`rate_limit` / `concurrency_limit` / `breaker` / `callers` …）显式拒绝、需重启（保护桶余额 / 冷却 / 熔断状态）。
 - **两域解耦** —— 调用方令牌（管理本系统消费额度）与上游自有令牌互不相通，调用方凭据永不发给供应商。
 - **多实例共享配额** —— `-redis-addr` 接 Redis 后限流 / 预算 / 上游 429 冷却跨实例一份（Lua 原子扣减）；Redis 故障 fail-open 放行 + 告警。
-- **源码映射** —— 分层与包一一对应：入口 `server` + `codec`、治理 `policy`、路由 `registry` + `routing`、适配 `adapter` + `stream`、归一观测 `usage` + `cost` + `errors` + `telemetry`，横切安全在 `security`（出网校验 / 凭据 / 脱敏）。
+- **源码映射** —— 分层与包一一对应：入口 `server` + `codec`、治理 `policy`、路由 `registry` + `routing`、适配 `adapter` + `stream`、归一观测 `usage` + `cost` + `errors` + `telemetry`，横切安全在 `security`（出网校验 / 凭据 / 脱敏）；共享计数在 `share`（内存 / Redis 双实现）、虚拟 key 内省在 `introspect`。
 
 ## 三、功能总览
 
@@ -87,14 +87,17 @@
 |---|---|---|
 | 三入口统一管线 | Chat / Responses / Anthropic Messages 同一转发管线，同族协议零翻译 | 6.1 |
 | 11 家供应商适配 | 出站优先 Responses 形，Claude 走 Anthropic Messages、Gemini 走原生 SDK；usage 逐家归一 | 6.4 |
-| 路由与降级 | `priority` 有序降级链（同输入同决策）；`round_robin` **按调用顺序轮转**（计数器驱动，跨请求不可复现）；降级不可用显式报错 | 6.4 |
-| 熔断三态 | 连续可归因失败阈值 → 冷却 → 半开探测；期间跳过转降级链 | 6.4 |
+| 路由 | `priority`（同输入同决策）/ `round_robin`（按调用顺序轮转，跨请求不可复现）；模型在请求发出时已确定，FG 不换模型/端点 | 6.4 |
+| 熔断三态 | 连续可归因失败阈值 → 冷却 → 半开探测；期间直接返回 502 `endpoint_cooling` | 6.4 |
 | 熔断状态边界 | **仅进程内**（不跨实例、不走 Redis）：多实例部署时各实例独立计数；需要全局熔断请在外层（如 LB / 调用方）做，⛔ 不要指望 FG 内部共享（R23 显式声明） | — |
-| 失败类型 fallback | 七类失败类型（`general` / `context_window` / `content_policy` / `budget` / `rate_limit` / `timeout` / `upstream_error`）各配降级链 | 6.4 |
 | 多层限流 | 契约桶（端点 / 调用方 `tpm·rpm·burst_s`）+ 并发位 + 过载闸；未登记不限流、无默认值 | 6.4、6.5 |
 | 多 key 令牌池 | 同供应商多 key 三层配额（`per_key` / `shared` / `key_limits`），N key = N 份容量 | 6.4 |
 | 预算与护栏 | 调用方 token 预算（触顶 403 / 429）、正则 + Webhook 护栏 | 6.5、七 |
 | 调用方鉴权与 scope | `key_hash` + 必填过期 + 模型 / 端点 / 预算 scope；审计四元组，明文与哈希不入日志 | 6.5 |
+| 虚拟 key 内省 | 静态 `callers` 未命中时问 NGAS；active 5s / inactive 30s 缓存；依赖不可用 fail-closed | 6.5 |
+| 数据面 TLS | 非环回（含全接口 / 主机名）强制加密，最低 TLS 1.2；`-tls-client-ca` 可选 mTLS | 七 |
+| 两段式停机 | readiness 503 摘流量 → 排空在途（默认 10s）→ 超时强制取消 | 5.6 |
+| 费用回传 | 非流式 `usage.cost_cny`（元，6 位小数）；流式末帧；取消 / 失败同样回传 | 6.2 |
 | 流式与断连检测 | SSE 逐帧转发、断连延迟上界检测、usage 末帧归一 | 6.2 |
 | 显式取消 | `X-Client-Request-Id` + `/v1/cancel`，在途 409 语义、fire-and-forget | 6.1 |
 | 错误九分类 | 归一 type + 具体 code；429 一律带 `Retry-After`；网关不重试 | 6.3 |
@@ -123,10 +126,11 @@ FlyingGateway/                  ← 仓库根
 │   ├── stream/                 流式转发、SSE 扫描与帧编码
 │   ├── adapter/                11 家供应商适配器（出站协议转换、usage 归一）
 │   ├── registry/               端点注册表（路由的唯一真源）
-│   ├── routing/                路由与降级链
-│   ├── detect/                 供应商识别（按 base_url / 响应特征判定 adapter）
+│   ├── routing/                上下文越界判定
 │   ├── policy/                 限流与预算（令牌桶、token 预算）
 │   ├── security/               出网校验、凭据脱敏
+│   ├── share/                  共享计数存储（内存 / Redis 双实现：限流、预算、冷却）
+│   ├── introspect/             虚拟 key 内省客户端（HTTP 问 NGAS，进程内缓存）
 │   ├── usage/                  用量归一
 │   ├── cost/                   费用计量（费率表驱动）
 │   ├── errors/                 错误九分类
@@ -134,9 +138,11 @@ FlyingGateway/                  ← 仓库根
 │   └── version/                版本载体（-ldflags 注入点）
 ├── config/
 │   ├── gateway.example.json    端点注册表样例
-│   ├── gateway.json            端点注册表（正式配置，7 端点）
+│   ├── gateway.json            端点注册表（正式配置，11 端点 + 1 embedding）
 │   └── rates.json              费率表（费用计量数据源）
 ```
+
+> `docs/`、`tests/`、`specs/`、`progress/`、`reference/` 为本地留档（`.gitignore` 排除，不入库）。
 
 ## 五、快速开始
 
@@ -155,6 +161,7 @@ go build -o bin/gateway ./cmd/gateway
 | `<credential_ref>`    | 上游凭据。注册表每条 endpoint 的 `credential_ref` 写**环境变量名**（如 `OPENAI_API_KEY`、`DEEPSEEK_API_KEY`），真值由环境注入 |
 | `GATEWAY_ADMIN_TOKEN` | 管理面鉴权 token（仅开管理面时需要）                                                                                                      |
 | `GATEWAY_REDIS_PASSWORD` | Redis 密码（仅 `-redis-addr` 多实例模式时需要）                                                                                       |
+| `virtual_keys.token_env` 指定的变量 | 启用虚拟 key 内省时的 FG 服务令牌（如 `FG_INTROSPECT_TOKEN`；⛔ 不存配置）                                                       |
 
 **3. 配置文件**
 
@@ -170,14 +177,18 @@ go run ./cmd/gateway -config config/gateway.example.json -rates config/rates.jso
 ```
 
 三个路径参数都有默认值（`config/gateway.example.json` / `config/rates.json` / `:8080`），
-在仓库根目录下 `./bin/gateway` 一条命令即可起；启动日志走 stderr，`{"status":"ok"}` 出现即就绪。
-⚠️ `-listen` 默认 `:8080` 是**全接口**监听，对外部署时显式给内网 IP（如示例的 `127.0.0.1:8080`）。
+但**默认监听 `:8080` 是全接口 + 明文，未启用 TLS 时拒绝启动**（同网段任何设备都能读到
+prompt 与 API key）⇒ 本机起服务请显式绑环回（上面示例的 `-listen 127.0.0.1:8080`）；
+对外部署给 `-tls-cert` / `-tls-key`，非环回**强制** TLS（可选 `-tls-client-ca` 开 mTLS）。
+启动日志走 stderr，`{"status":"ok"}` 出现即就绪。
 ⚠️ **2026-12-02 起**：`callers` 为空且监听非环回 ⇒ **拒绝启动**（R15：无鉴权开放网关，任何能连到该端口的人都能烧上游额度）。本机单机调试用 `-listen 127.0.0.1:8080`；确实要开放且无调用方登记时，显式加 `--allow-open` 承认风险。
 
 可选开关（全表见「七、运行参数」）：
 
 - **管理面**（默认关闭）：`-admin-listen 127.0.0.1:8090` + 环境变量 `GATEWAY_ADMIN_TOKEN`
   （缺 token 拒启），提供 `/admin/*` 与 `/metrics`；监听地址须 IP 字面量（环回 / 私网），⛔ 不绑公网；
+- **数据面 TLS**（非环回强制）：`-tls-cert` + `-tls-key`（成对，最低 TLS 1.2）；
+  再加 `-tls-client-ca` 即启用 mTLS（强制校验每个连入的客户端证书）；
 - **本地环回上游**（Ollama 等）：加 `-allow-loopback`；
 - **多实例共享配额**：`-redis-addr host:port`（密码走 `GATEWAY_REDIS_PASSWORD`）。
 
@@ -192,7 +203,9 @@ curl http://127.0.0.1:8080/health/readiness
 
 **6. 停止与热加载**
 
-- 停止：`Ctrl+C`（SIGINT）或 SIGTERM ⇒ 在途请求以 `shutdown` 原因收口后优雅退出；
+- 停止：`Ctrl+C`（SIGINT）或 SIGTERM ⇒ **两段式停机**：readiness 先转 503 摘流量 →
+  等在途请求自然收口（默认 10s，`-drain-grace` 可调，≤0 按 10s）→ 超时仍有在途则强制取消
+  （以 `shutdown` 原因收口）后退出；
 - 热加载：`SIGHUP` 或管理面 `POST /admin/reload` 重读注册表 / 费率表（先校验后原子替换，
   失败保留旧表；端点增删等需重启项会显式拒绝，见 6.4）。
 
@@ -202,7 +215,7 @@ curl http://127.0.0.1:8080/health/readiness
 
 ### 6.1 入口（客户端 → 网关）
 
-OpenAI 兼容 HTTP API。注册表 `callers` 非空时，`/v1/*` 须带
+OpenAI 兼容 HTTP API。注册表 `callers` 非空、或启用了 `virtual_keys` 内省时，`/v1/*` 须带
 `Authorization: Bearer <key>`（缺失 / 无效 / 过期 ⇒ 401 通用错误，三态不区分防枚举；
 超 scope ⇒ 403 `scope_exceeded`）。调用方登记与密钥生命周期见 6.5。
 
@@ -218,7 +231,7 @@ OpenAI 兼容 HTTP API。注册表 `callers` 非空时，`/v1/*` 须带
 | `POST /v1/messages`        | Anthropic Messages 兼容入口（Anthropic SDK / Claude Code 类客户端可直连；同一转发管线） |
 | `POST /v1/embeddings`      | OpenAI 兼容 embedding（独立 `embeddings` 路由表；`model` 填 embedding 别名） |
 | `GET /v1/models`            | 列出注册表模型别名与能力（tools / stream / vision、上下文窗口、输出上限） |
-| `GET /v1/rates`             | 下发费率快照（微元 / 1M tokens 整数单价 + 峰时倍率），供下游算请求前预扣 |
+| `GET /v1/rates`             | 下发费率快照（元 / 1M tokens 单价 + 峰时倍率），供下游算请求前预扣 |
 | `GET /v1/limits`            | 下发并发口径：**按模型分组**的每把 key 上限与模型内合计（⛔ 不含令牌本身），供下游按模型定 worker 数 |
 | `POST /v1/cancel`           | 显式取消在途执行，请求体 `{"client_request_id": "..."}`                 |
 | `GET /health`               | 存活探针（不鉴权）                                                        |
@@ -243,7 +256,7 @@ curl http://127.0.0.1:8080/v1/embeddings \
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_CALLER_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model": "gpt-6-luna", "messages": [{"role": "user", "content": "你好"}], "stream": false}'
+  -d '{"model": "OpenAI/GPT-6-Luna", "messages": [{"role": "user", "content": "你好"}], "stream": false}'
 ```
 
 **流式调用**（`"stream": true`，收 SSE 帧；末帧带 usage 归一后计量）：
@@ -252,7 +265,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 curl -N http://127.0.0.1:8080/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_CALLER_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model": "gpt-6-luna", "messages": [{"role": "user", "content": "你好"}], "stream": true}'
+  -d '{"model": "OpenAI/GPT-6-Luna", "messages": [{"role": "user", "content": "你好"}], "stream": true}'
 ```
 
 **请求标识与取消**：可选请求头 `X-Client-Request-Id` 携带本轮唯一标识（不传则网关生成），
@@ -315,7 +328,7 @@ part 数组：`{type:"text", text}` / `{type:"image_url", image_url:{url}}`）�
   "id": "chatcmpl-xxx",
   "object": "chat.completion",
   "created": 1731560000,
-  "model": "gpt-6-luna",
+  "model": "OpenAI/GPT-6-Luna",
   "choices": [{
     "index": 0,
     "message": {
@@ -353,7 +366,7 @@ part 数组：`{type:"text", text}` / `{type:"image_url", image_url:{url}}`）�
   "object": "response",
   "created_at": 1731560000,
   "status": "completed",
-  "model": "gpt-6-luna",
+  "model": "OpenAI/GPT-6-Luna",
   "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "你好"}]}],
   "output_text": "你好",
   "usage": {
@@ -375,6 +388,12 @@ part 数组：`{type:"text", text}` / `{type:"image_url", image_url:{url}}`）�
 **输出 · usage 归一口径**（两入口一致语义）：`input`/`prompt` 侧为**总输入**（缓存命中与缓存写入
 分列在 `*_tokens_details`，不打折并入）；`output`/`completion` 侧含 `reasoning_tokens` 维度。
 所有 usage 经逐家归一（MiMo 两拍收口、Kimi `choices[0].usage` 等差异在适配层抹平）。
+
+**费用回传（`usage.cost_cny`）**：计量结果按**元**回传（6 位小数）—— 非流式注入响应体
+`usage.cost_cny`；Chat 流式在 `data: [DONE]` **之前**追加一帧
+`{"object":"chat.completion.chunk","choices":[],"usage":{"cost_cny":0.000500},"x_gateway_cost":true}`
+（放在 `[DONE]` 之后客户端会直接丢弃）；Responses / Messages 流式注入**最后一个带 usage 的事件**
+（不造新事件类型，避免对应 SDK 当未知事件丢弃）。取消 / 失败路径同样回传已发生费用（R20）。
 
 **输入 / 输出 · `POST /v1/messages`（Anthropic Messages）**：
 
@@ -401,10 +420,13 @@ usage）→ `message_stop`。
 | 端点 | 输入 | 输出 |
 |---|---|---|
 | `GET /v1/models` | — | `{"object":"list","data":[{id, object:"model", owned_by, context_window, max_output_tokens, capabilities:{supports_tools, supports_stream, supports_vision}}]}` |
-| `GET /v1/rates` | — | `{"object":"list","snapshot_date":"…","models":[{model, input_micros_per_mtok, output_micros_per_mtok, cache_read_micros_per_mtok, peak_multiplier, context_window}]}` |
+| `GET /v1/rates` | — | `{"object":"list","snapshot_date":"…","models":[{model, input_cny_per_mtok, output_cny_per_mtok, cache_read_cny_per_mtok, peak_multiplier, context_window}]}` |
 | `GET /v1/limits` | — | `{"object":"list","models":[{model, endpoint_concurrency_limit, key_concurrency_total, concurrency_limit, pools:[{credential_ref, key_concurrency_total, keys:[{index, concurrency_limit}]}]}]}`（`concurrency_limit` = 两道闸取小） |
 | `POST /v1/cancel` | `{"client_request_id": "..."}` | `{"cancelled": true\|false}` |
 | `GET /health` | — | `{"status":"ok"}` |
+
+`/v1/models` 的 `id` 是**对外展示/调用名**（`供应商/模型`，如 `Qwen/Qwen4-Max`）；
+内部 `upstream_model`（如 `qwen4-max`）只用于出站与计费，不出现在响应中。
 
 ### 6.3 错误代码列表
 
@@ -432,7 +454,6 @@ usage）→ `message_stop`。
 | 400 | `invalid_request` | 请求体解析失败 / 字段非法 |
 | 400 | `context_exceeded` | 估算输入 + 输出上限超出 `context_window` |
 | 400 | `unsupported_capability` | 请求能力超出端点能力（如不支持的 `previous_response_id`） |
-| 400 | `detect_failed` | 端点供应商识别失败（`base_url` / `upstream_model` 推断不出供应商） |
 | 400 | `ingress_protocol_mismatch` | 入口协议与模型族错配（Claude 模型须走 `/v1/messages`，其它供应商须走 OpenAI 形入口） |
 | 400 | `invalid_content_part` / `invalid_tool_arguments` / `invalid_tool_schema` | 请求内容或工具定义不合法 |
 | 401 | `unauthorized` | 调用方 API key 缺失 / 无效 / 过期（注册表 `callers` 非空时；三态同形防枚举，归因见审计） |
@@ -452,7 +473,7 @@ usage）→ `message_stop`。
 | 500 | `credential_unresolved` | `credential_ref` 环境变量解析失败 |
 | 500 | `auth_scheme_missing` | 适配器未声明鉴权头 |
 | 502 | `upstream_error` | 上游 5xx / 错误体 / 响应解析失败（对内诊断子码：`response_parse_failed`、`encode_failed`、`stream_encode_failed`、`stream_finish_failed`、`request_build_failed`、`request_marshal_failed` 等） |
-| 502 | `endpoint_cooling` | 端点熔断冷却中被跳过（降级链上无可用端点时的最终报错；状态见 `/admin/health`） |
+| 502 | `endpoint_cooling` | 端点熔断冷却中（状态见 `/admin/health`） |
 | 504 | `timeout` | 单次上游调用超时（端点 `timeout_s` 预算） |
 
 **可重试性**：网关 ⛔ 不做模型调用重试 —— 重试由 harness / 调用方系统控制，失败原样返回
@@ -483,12 +504,13 @@ usage）→ `message_stop`。
 | `limits_group`      | 可选，配额共享组名：同组端点共享一份 `rate_limit` / `concurrency_limit` 计数（同供应商多模型 / 多 key / 多部署共享配额池的语义）；空 = 自成一组，同组声明必须逐字一致 |
 | `breaker`           | 可选，端点熔断三态配置 `{failure_threshold, cooldown_s, probe}`（连续可归因失败阈值 / 冷却秒数 / 半开同时放行探测数）；缺省 = `5 / 30 / 1` |
 
-- **路由语义**：`priority` = 显式有序降级链（主端点失败沿链回退，降级目标须可用，
-  不可用显式报错）；`round_robin` = 轮转（计数器驱动，**跨请求不可复现**：第 N 次请求落到哪家取决于此前调用次数）。`priority` 的决策可复现，顺序不依赖遍历偶然性。
+- **路由语义**：`priority` = 按 Priority 选端点（同输入同决策）；`round_robin` = 轮转
+  （计数器驱动，**跨请求不可复现**：第 N 次请求落到哪家取决于此前调用次数）。
+  模型在请求发出时已确定，FG 不在请求内换模型/端点。
 - **配额与过载（锚点分离）**：限流锚定套餐契约（端点 `rate_limit` / 调用方 `callers.rate_limit`
   按登记走，未登记 ⇒ 不限流），过载保护锚定实测容量（`--max-in-flight`）；
-  两道闸并联判定，超限一律 `429` + `Retry-After`。多供应商混合流量下，每次上游尝试
-  占它命中端点（或其共享组）的并发位与配额 —— 降级换供应商即换计数主体。
+  两道闸并联判定，超限一律 `429` + `Retry-After`。每次上游尝试占它命中端点
+  （或其共享组）的并发位与配额。
 - **上游多 key（`credential_rate_limits`）**：同一供应商多个 key（`credential_ref` 环境变量值
   逗号/换行分隔）可按三层登记套餐配额 —— `per_key` 每 key 一份桶（N key = N 份容量）、
   `shared` 全池共享（org/项目级配额池）、`key_limits` 逐 key 覆盖（不同订阅档混池）；
@@ -518,10 +540,11 @@ usage）→ `message_stop`。
   ⛔ 管理面不绑公网。
 - **配置热加载**：`SIGHUP` 或 `POST /admin/reload` 重读注册表/费率表，先校验后原子替换、
   失败保留旧表。可热更：费率表、端点 `base_url`/`upstream_model`/`timeout_s`/
-  `priority`/`context_window`/`max_output_tokens`/`capabilities`/`fallback_chains`；
+  `priority`/`context_window`/`max_output_tokens`/`capabilities`/`protocol`；
   **需重启**（显式拒绝并列出）：端点增删、`rate_limit`/`concurrency_limit`/`limits_group`/
   `breaker`/`credential_rate_limits`/`callers`（运行时组件绑定，热换会洗掉
   桶余额/冷却/熔断状态）。
+  ⚠️ `virtual_keys` 在启动期装配（内省客户端 + 缓存）：改配置后须**重启生效**，热加载不重接客户端。
 - **多实例部署**：`-redis-addr` 接 Redis 后限流/预算/上游 429 冷却计数**跨实例一份配额**
   （Lua 原子扣减 + `TIME` 统一时钟；不设 = 内存单实例模式）；Redis 故障时限流/预算
   fail-open 放行 + warn 告警（业务可用性优先，恢复自动回归）。
@@ -530,6 +553,7 @@ usage）→ `message_stop`。
 
 调用方的**身份 + 密钥 + 过期 + scope + 配额**在注册表 `callers` 节合一登记（单源）。
 `callers` 为空 ⇒ 开放模式（不校验，本地形态）；非空 ⇒ `/v1/*` 强制鉴权。
+`callers` 为空但启用 `virtual_keys` 内省时**同样强制鉴权**（见下「虚拟 key 内省」）。
 
 ```json
 "callers": [
@@ -539,7 +563,7 @@ usage）→ `message_stop`。
       { "key_hash": "<sha256 小写 hex 64 位>", "expires_at": "2027-02-18T00:00:00Z" }
     ],
     "scope": {
-      "models": ["gpt-6-luna", "gpt-4o"],
+      "models": ["OpenAI/GPT-6-Luna", "DeepSeek/DeepSeek-V4.1-Flash"],
       "endpoints": ["primary", "backup"],
       "token_budget": 0
     },
@@ -553,9 +577,14 @@ usage）→ `message_stop`。
 | `name` | 调用方标识（审计 / 预算 / 限流按它归并；全局唯一） |
 | `keys[]` | 密钥登记 1–2 把：`key_hash` = key 的 **SHA-256 小写 hex**（⛔ 明文不入配置，非此形状启动报错）；`expires_at` = 过期时刻（RFC3339，必填、必须未来，⛔ 永不过期） |
 | `scope.models` | 允许的模型集（显式非空，须引用已登记模型；⛔ 不设默认全集） |
-| `scope.endpoints` | 允许的端点集（显式非空；降级链同样受此约束，⛔ 降级不绕过 scope） |
+| `scope.endpoints` | 允许的端点集（显式非空） |
 | `scope.token_budget` | token 预算上限（0 = 不限）；触顶 ⇒ 403 `scope_exceeded` |
 | `rate_limit` | 可选，契约配额 `{tpm, rpm, burst_s}`；**未登记 ⇒ 不限流**，⛔ 不套默认值 |
+
+运行期 scope 按**轴**判空：某轴为空 = 该轴不限制（虚拟 key 只带 `models` 时不会被空
+`endpoints` 全拒）；非空才按白名单拒，403 message 会带出该调用方的 `allowed` 模型列表
+（只回自己的权限，不泄露其他调用方）。⚠️ 静态登记仍要求两轴显式非空 —— 按轴判空是
+虚拟 key 的占位语义，不是配置容错。
 
 **密钥签发与轮换**：
 1. 生成 key（≥ 128 bit 熵）：`openssl rand -hex 32`；
@@ -564,6 +593,36 @@ usage）→ `message_stop`。
 3. 轮换 = 新旧两把 key 并存（`keys` 放 2 条）→ 调用方切新 key → 旧 key 到期自动失效
    或从配置移除（轮换窗口不断流，⛔ 不堆历史 key）；
 4. 过期：运行期到 `expires_at` 立即拒（401）；配置里留着过期 key 会在下次启动时报错。
+
+**虚拟 key 内省（`virtual_keys`，可选）**：用户级虚拟 key（`ngk_*`）不落网关配置，
+静态 `callers` 未命中时由网关向 NGAS 内省端点验证（RFC 7662 形态）。FG **只经 HTTP**
+问 NGAS，⛔ 不访问它的数据库：
+
+```json
+"virtual_keys": {
+  "enabled": true,
+  "introspect_url": "https://ngas.internal/internal/virtual-keys/introspect",
+  "token_env": "FG_INTROSPECT_TOKEN",
+  "cache_ttl": "5s",
+  "neg_cache_ttl": "30s",
+  "timeout": "300ms",
+  "fail_mode": "closed"
+}
+```
+
+| 字段 | 含义 |
+|---|---|
+| `enabled` | 开关；`false`（默认）⇒ 行为与只走静态 `callers` 逐位一致 |
+| `introspect_url` | NGAS 内省端点**完整 URL**（网关对它发 `POST {"token":"<key>"}`，带 `Authorization: Bearer <token_env 的值>`） |
+| `token_env` | FG 服务令牌的**环境变量名**（⛔ 不存令牌本身；启用时必须非空且环境变量有值，否则启动失败） |
+| `cache_ttl` / `neg_cache_ttl` | 有效 / 无效结果缓存（默认 `5s` / `30s`）：有效结果短缓存让吊销秒级生效，无效结果长缓存防未知 key 扫描打爆 NGAS |
+| `timeout` | 单次内省超时（默认 `300ms`） |
+| `fail_mode` | 只允许 `closed`：NGAS 不可达 / 服务令牌被拒 ⇒ **拒绝**（401）；写 `open` 在加载期直接报错 |
+
+判定语义：NGAS 返回 `active=true` ⇒ 以 `user:<user_id>` 身份放行（`scope.models` 取自内省结果，
+空 = 该轴不限）；`active=false` ⇒ 401 `unauthorized`（**不是错误**，按无效 key 处理）；
+依赖不可用 / 服务令牌错 ⇒ 401（fail-closed，服务令牌错不重试）。同一 key 的并发未命中只打
+一次 NGAS（singleflight），缓存超 10000 条整体清空（缓存不是真相）。
 
 **判定与留痕**：鉴权（401）与 scope（403）判定都写审计行（结构化日志
 `caller_decision`）：`caller` / `route` / `decision` / `correlation_id` 四元组 + `reason`，
@@ -580,9 +639,13 @@ usage）→ `message_stop`。
 | `--config`                   | `-c` | 端点注册表配置路径（JSON）                                                      | `config/gateway.example.json` |
 | `--rates`                    | `-r` | 费率表路径（JSON）                                                              | `config/rates.json`           |
 | `--listen`                   | `-l` | 数据面监听地址（host:port）                                                     | `:8080`（全接口）             |
+| `--tls-cert`                 | —    | 数据面 TLS 证书路径（非环回监听时必填）                                         | —                              |
+| `--tls-key`                  | —    | 数据面 TLS 私钥路径（与 `--tls-cert` 成对）                                     | —                              |
+| `--tls-client-ca`            | —    | 客户端 CA 路径（给了就启用 mTLS：强制校验每个连入的客户端证书）                 | —                              |
 | `--admin-listen`             | `-a` | 管理面监听地址（须内网 IP，⛔ 不绑公网）                                        | 关闭                            |
 | `--allow-loopback`           | `-L` | 出网校验放行环回地址（本地 Ollama 等）                                          | 关                              |
 | `--allow-open`               | —    | 允许「非环回 + callers 为空」的无鉴权开放网关（默认拒绝）                       | 关                              |
+| `--drain-grace`              | —    | 停机排空窗口：摘流量后等待在途请求收口的最长时间                                | `10s`（≤0 按 10s）            |
 | `--pprof-listen`             | `-p` | pprof 排障端点（只绑环回，⛔ 不绑公网）                                         | 关闭                            |
 | `--cancel-grace`             | `-g` | 延迟取消窗口（0 = 立即取消）                                                    | `0`                           |
 | `--cancel-grace-provider`    | `-G` | 按 provider 覆盖延迟窗口（`provider=时长`，可重复）                           | —                              |
@@ -630,7 +693,7 @@ go vet ./...          # 静态检查
 go test -race ./...   # 全量测试（含竞态检测）
 ```
 
-当前版本 **0.15.0**（git tag `v0.15.0`）。版本 = **git tag**（`v主.大.小`），⛔ 不在源码硬编码版本常量；需要运行时版本的构建用
+最新 release tag **v0.17.0**。版本 = **git tag**（`v主.大.小`），⛔ 不在源码硬编码版本常量；需要运行时版本的构建用
 `-ldflags` 注入 `internal/version` 的 `Version` 变量。协作规则见 [`AGENTS.md`](AGENTS.md)。
 
 ## 试用与反馈
