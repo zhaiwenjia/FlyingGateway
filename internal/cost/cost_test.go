@@ -4,6 +4,7 @@
 package cost
 
 import (
+	"math/big"
 	"testing"
 	"time"
 
@@ -395,5 +396,107 @@ func BenchmarkCalculateCost(b *testing.B) {
 				_ = CalculateCost(&benchCostUsage, c.rate, callTime)
 			}
 		})
+	}
+}
+
+// TestCalculateCostYuan6Precision 钉住「记账口径 = 元 + 小数点后 6 位」：
+// CostYuan6 必须由**全精度和**直接定点，⛔ 不能先用 round4 舍到 4 位再转。
+//
+// 断言有效性（2026-12-09 复核缺陷 2）：
+//   - 旧实现 round4(total)=0.0000 ⇒ 0.000049 变 "0.000000"（免费）；
+//   - 旧实现 0.0123456 → round4=0.0123 ⇒ "0.012300"（第 5/6 位恒 0）。
+//
+// 本表前两行就能把它们钉红。
+func TestCalculateCostYuan6Precision(t *testing.T) {
+	call := time.Date(2026, 11, 16, 13, 30, 0, 0, beijing) // 谷时，倍率 1
+	cases := []struct {
+		name    string
+		rate    *ModelRate
+		usage   *core.Usage
+		wantY6  string
+		wantCNY float64
+	}{
+		{
+			name:   "极小值不被抹成0",
+			rate:   &ModelRate{Model: "tiny", InputPriceCNY: 49},
+			usage:  &core.Usage{InputTokens: 1, InputTokensUncached: 1},
+			wantY6: "0.000049",
+			// 展示口径仍是 4 位小数（CostCNY 契约不变）
+			wantCNY: 0,
+		},
+		{
+			name:   "最小1微元",
+			rate:   &ModelRate{Model: "one", InputPriceCNY: 1},
+			usage:  &core.Usage{InputTokens: 1, InputTokensUncached: 1},
+			wantY6: "0.000001",
+			// round4(0.000001) = 0（展示值），记账值仍是 1 微元
+			wantCNY: 0,
+		},
+		{
+			name:   "第5-6位不再恒为0",
+			rate:   &ModelRate{Model: "mid", InputPriceCNY: 12.3456},
+			usage:  &core.Usage{InputTokens: 1000, InputTokensUncached: 1000},
+			wantY6: "0.012346", // 0.0123456 四舍五入到 1e-6
+			// 展示值仍是 4 位（0.0123），与记账值分开
+			wantCNY: 0.0123,
+		},
+		{
+			name:    "零用量",
+			rate:    &ModelRate{Model: "zero", InputPriceCNY: 100},
+			usage:   &core.Usage{},
+			wantY6:  "0.000000",
+			wantCNY: 0,
+		},
+		{
+			name:    "大额仍精确",
+			rate:    &ModelRate{Model: "big", InputPriceCNY: 1000},
+			usage:   &core.Usage{InputTokens: 1_000_000_000, InputTokensUncached: 1_000_000_000},
+			wantY6:  "1000000.000000",
+			wantCNY: 1_000_000,
+		},
+	}
+	for _, c := range cases {
+		got := CalculateCost(c.usage, c.rate, call)
+		if got.CostYuan6.String() != c.wantY6 {
+			t.Fatalf("%s: CostYuan6 = %q，期望 %q", c.name, got.CostYuan6.String(), c.wantY6)
+		}
+		if got.CostCNY != c.wantCNY {
+			t.Fatalf("%s: CostCNY = %v，期望 %v（4 位展示口径）", c.name, got.CostCNY, c.wantCNY)
+		}
+	}
+}
+
+// TestFromUSDTicksYuan6Precision 钉住自报费用也走同一条定点口径：
+// 100000 ticks = 1e-5 USD × 7 = 0.00007 元（旧实现 round4 → 0.0001，多算 30 微元）。
+func TestFromUSDTicksYuan6Precision(t *testing.T) {
+	c := FromUSDTicks(100_000, nil)
+	if got := c.CostYuan6.String(); got != "0.000070" {
+		t.Fatalf("CostYuan6 = %q，期望 0.000070（1e-5 USD × 7）", got)
+	}
+	if c.CostCNY != 0.0001 {
+		t.Fatalf("CostCNY = %v，期望 0.0001（4 位展示口径不变）", c.CostCNY)
+	}
+}
+
+// TestYuan6OfRatEdges 钉住定点转换的舍入与溢出边界（helper 级）。
+func TestYuan6OfRatEdges(t *testing.T) {
+	cases := []struct {
+		rat  *big.Rat
+		want core.Yuan6
+	}{
+		{big.NewRat(0, 1), 0},
+		{big.NewRat(1, 1_000_000), 1},   // 1 微元
+		{big.NewRat(49, 1_000_000), 49}, // 49 微元
+		{big.NewRat(1234567, 1_000_000), 1234567},
+		{big.NewRat(-1, 1_000_000), -1}, // 负数（退款）保留符号
+		{big.NewRat(-1, 3_000_000), 0},  // -0.33 微元 ⇒ 0（不产生负零）
+	}
+	for _, c := range cases {
+		if got := yuan6OfRat(c.rat); got != c.want {
+			t.Fatalf("yuan6OfRat(%v) = %d，期望 %d", c.rat, got, c.want)
+		}
+	}
+	if got := yuan6OfRat(nil); got != 0 {
+		t.Fatalf("nil ⇒ 0，实得 %d", got)
 	}
 }
