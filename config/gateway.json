@@ -21,7 +21,7 @@
     },
     {
       "name": "Zhipu/GLM-5.3-Flash",
-      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "base_url": "https://open.bigmodel.cn/api/v1",
       "model": "Zhipu/GLM-5.3-Flash",
       "upstream_model": "glm-5.3-flash",
       "provider_name": "zhipu",
@@ -111,7 +111,7 @@
     },
     {
       "name": "Zhipu/GLM-5.3",
-      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "base_url": "https://open.bigmodel.cn/api/v1",
       "model": "Zhipu/GLM-5.3",
       "upstream_model": "glm-5.3",
       "provider_name": "zhipu",

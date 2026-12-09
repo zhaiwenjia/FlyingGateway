@@ -366,6 +366,19 @@ func TestLoadGatewayConfig(t *testing.T) {
 	if _, err := r.Lookup("Moonshot/Kimi-K3.1-Pro"); err == nil {
 		t.Fatal("Moonshot/Kimi-K3.1-Pro 已按用户要求下线（并发/限流过低），不应再出现在正式配置里")
 	}
+	// 反向锁：智谱 GLM 走 **Responses** 端点，base_url 必须是 /api/v1。
+	// ⚠️ 2026-12-09 实测：chat 的 base_url 是 /api/paas/v4；拿它拼 /responses
+	// 会得到上游 404（{"status":404,"error":"Not Found","path":"/v4/responses"}）。
+	// 官方 Responses 端点是 POST https://open.bigmodel.cn/api/v1/responses。
+	for _, name := range []string{"Zhipu/GLM-5.3", "Zhipu/GLM-5.3-Flash"} {
+		ep, err := r.Lookup(name)
+		if err != nil {
+			t.Fatalf("Lookup(%s) 报错: %v", name, err)
+		}
+		if ep.BaseURL != "https://open.bigmodel.cn/api/v1" {
+			t.Errorf("%s base_url = %q, want https://open.bigmodel.cn/api/v1（Responses 端点）", name, ep.BaseURL)
+		}
+	}
 	for _, ep := range list {
 		if ep.Name != ep.Model {
 			t.Errorf("端点名与对外模型名不同: name = %q, model = %q（端点名须与展示名相同）", ep.Name, ep.Model)
