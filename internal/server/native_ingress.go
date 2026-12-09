@@ -395,7 +395,7 @@ func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *exe
 	// 费用只走响应头 + 计费日志，不往响应体注入：原生形状里的 usage 字段名各家不同
 	// （Responses 是 usage / Messages 是 usage 但语义不同），注入会破坏「原样转发」。
 	if c, ok := s.nativeCost(h, ep, startTime); ok {
-		w.Header().Set("X-Gateway-Cost-CNY", formatCostYuan(c.CostMicros))
+		w.Header().Set("X-Gateway-Cost-CNY", formatCostYuan(c.CostYuan6))
 		w.Header().Set("X-Gateway-Cost-Source", string(c.Source))
 	}
 	w.WriteHeader(http.StatusOK)

@@ -329,7 +329,7 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 	// 费用只走 X-Gateway-Cost-CNY + 计费日志，不往响应体注入：Gemini 原生形状里 usage 叫
 	// usageMetadata，硬塞顶层 usage 会破坏「原样转发」。
 	if c, ok := s.nativeCost(h, ep, startTime); ok {
-		w.Header().Set("X-Gateway-Cost-CNY", formatCostYuan(c.CostMicros))
+		w.Header().Set("X-Gateway-Cost-CNY", formatCostYuan(c.CostYuan6))
 		w.Header().Set("X-Gateway-Cost-Source", string(c.Source))
 	}
 	w.WriteHeader(http.StatusOK)

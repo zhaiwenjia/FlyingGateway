@@ -355,10 +355,14 @@ func (s *Server) finishSpan(span *telemetry.Span, h *execHandle) {
 
 // ---- 错误出口 ----
 
-// formatCostYuan 把内部整数费用（1e-6 元）格式化为对外的人民币元字符串（6 位小数）。
-// 对外字段统一用元；内部整数只用于精确累加（浮点累计会偏）。
-func formatCostYuan(costMicros int64) string {
-	return strconv.FormatFloat(float64(costMicros)/1e6, 'f', 6, 64)
+// formatCostYuan 把内部定点费用（core.Yuan6，1 单位 = 0.000001 元）格式化为
+// 对外的人民币元字符串（小数点后 6 位，不足补零）。
+//
+// 对外字段统一用元；内部定点只用于精确累加（浮点累计会偏）。
+// ⚠️ 2026-12-09：入参由裸 int64 改为 core.Yuan6 —— 裸整数在调用点看不出单位，
+// 换单位时最容易漏改的就是"看起来一样的 int64"。
+func formatCostYuan(v core.Yuan6) string {
+	return v.String()
 }
 
 // flush 刷新响应缓冲（客户端断连时的写失败是断连第三信号）。

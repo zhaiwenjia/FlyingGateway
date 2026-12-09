@@ -3,6 +3,11 @@
 
 package core
 
+import (
+	"math"
+	"strconv"
+)
+
 // CostSource 是费用来源枚举（统一 SDD 5.1 / 5.6）。
 type CostSource string
 
@@ -15,6 +20,49 @@ const (
 	CostUnknown CostSource = "unknown"
 )
 
+// Yuan6 是金额的**精确定点表示**：1 个整数单位 = 0.000001 元。
+//
+// 为什么不用 float：0.0123 在二进制里不可精确表示，累加一万次就偏；
+// 为什么不用 int64 存"分"：单次调用常在 0.1–1 分之间，按分记账要么恒为 0
+// （白送）要么被四舍五入成噪声。
+//
+// String() 固定输出小数点后 6 位（不足补零、负数带负号、0 输出 "0.000000"），
+// 与 next_gen_agent_system 的 money.format_yuan 逐字一致 —— 两侧对账时
+// 同一个金额必须长得一模一样。
+type Yuan6 int64
+
+// String 返回定点 6 位小数的十进制字符串（不用科学计数法）。
+func (y Yuan6) String() string {
+	neg := y < 0
+	// 取反用 uint64 兜住 math.MinInt64：直接 -y 在 y = -2^63 时溢出。
+	var v uint64
+	if neg {
+		v = uint64(-(y + 1))
+		v++
+	} else {
+		v = uint64(y)
+	}
+	whole := v / 1_000_000
+	frac := v % 1_000_000
+	s := strconv.FormatUint(whole, 10) + "." +
+		strconv.FormatUint(frac+1_000_000, 10)[1:]
+	if neg {
+		return "-" + s
+	}
+	return s
+}
+
+// Yuan 返回 float64 元值（**仅展示/兼容用**，⛔ 不参与累加）。
+func (y Yuan6) Yuan() float64 {
+	return float64(y) / 1e6
+}
+
+// Yuan6FromFloat 把元（float64）转成定点（四舍五入到 1e-6 元）。
+// ⚠️ 只用于入口（供应商自报值、费率表换算是 decimal 口径但上游给出 float 的场合）。
+func Yuan6FromFloat(v float64) Yuan6 {
+	return Yuan6(math.Round(v * 1e6))
+}
+
 // Cost 是统一费用结构（统一 SDD 5.1，逐字段定义）。
 // 币种：主币种人民币；美元仅作参考（CostUSD = CostCNY / 7，round4）。
 // 精度：全精度计算、最后统一舍入一次（统一 SDD 5.2 / 5.7）。
@@ -23,14 +71,19 @@ type Cost struct {
 	// CostCNY 是本次调用总费用（人民币元），保留 4 位小数。
 	CostCNY float64
 
-	// CostMicros 是内部精确累加用的整数（单位 1e-6 元），
-	// 与 CostCNY 同源（CostMicros = round(CostCNY * 1e6)）；对外一律以元返回。
+	// CostYuan6 是内部**精确记账**用的定点金额：1 个整数单位 = 0.000001 元
+	// （= 元的小数点后第 6 位）。与 CostCNY 同源：
+	// CostYuan6 = round(CostCNY × 1e6)；对外一律以元字符串返回。
 	//
-	// 【为什么还要一个整数】下游按用户记账（next_gen_agent_system 的
-	// agent_accounts.balance_micros）必须累加**精确整数**：浮点 0.0123
+	// 【为什么还要一个定点整数】下游按用户记账（next_gen_agent_system 的
+	// agent_accounts.balance_yuan NUMERIC(20,6)）必须累加**精确值**：浮点 0.0123
 	// 在二进制里不可精确表示，累加一万次就偏；而「分」粒度对单次调用
-	// （常在 0.1–1 分）又太粗 ⇒ 内部用 1e-6 元整数做唯一可信口径。
-	CostMicros int64
+	// （常在 0.1–1 分）又太粗 ⇒ 内部用「元 × 1e6」的定点整数做唯一可信口径。
+	//
+	// ⚠️ 名字里的 6 是「小数点后 6 位」，**不是**旧单位：2026-12-09 起整条链路
+	// 的金额单位统一为元，字段名与接口里不再出现旧单位语义（SDD 见
+	// next_gen_agent_system 的 docs/specs/20261209-yuan-unit-migration-sdd.md）。
+	CostYuan6 Yuan6
 
 	// ---- 美元（参考）----
 	// CostUSD 是本次调用总费用（美元），按固定汇率换算，保留 4 位小数。
