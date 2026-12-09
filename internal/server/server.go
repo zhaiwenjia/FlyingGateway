@@ -333,7 +333,6 @@ func New(opts Options) (*Server, error) {
 // /v1/* 经调用方鉴权（注册表 callers 非空时强制）；/health 保持开放（存活探针）。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", s.callers.wrap(s.handleChatCompletions))
 	// Responses / Messages 原生透传（不经翻译 IR）：只改请求体的 model，其余逐字转发。
 	mux.HandleFunc("POST /v1/responses", s.callers.wrap(s.handleResponsesIngress))
 	mux.HandleFunc("POST /v1/messages", s.callers.wrap(s.handleMessagesIngress))

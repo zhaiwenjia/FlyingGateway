@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -100,7 +101,7 @@ func TestCallerAuth401(t *testing.T) {
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
 
 	// 无凭据 ⇒ 401。
-	resp := e.postJSON("/v1/chat/completions", chatHelloBody, nil)
+	resp := e.postJSON("/v1/responses", chatHelloBody, nil)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("无凭据 = %d，期望 401", resp.StatusCode)
 	}
@@ -110,7 +111,7 @@ func TestCallerAuth401(t *testing.T) {
 	}
 
 	// 错误 key ⇒ 401（与缺失同形 —— 防枚举）。
-	resp2 := e.postJSON("/v1/chat/completions", chatHelloBody,
+	resp2 := e.postJSON("/v1/responses", chatHelloBody,
 		map[string]string{"Authorization": "Bearer wrong-key"})
 	if resp2.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("错误 key = %d，期望 401", resp2.StatusCode)
@@ -121,12 +122,12 @@ func TestCallerAuth401(t *testing.T) {
 	}
 
 	// 有效 key ⇒ 放行。
-	resp3 := e.postJSON("/v1/chat/completions", chatHelloBody,
+	resp3 := e.postJSON("/v1/responses", chatHelloBody,
 		map[string]string{"Authorization": "Bearer ck-alpha"})
 	if resp3.StatusCode != http.StatusOK {
 		t.Fatalf("有效 key = %d，期望 200", resp3.StatusCode)
 	}
-	readBody(t, resp3)
+	_, _ = io.ReadAll(resp3.Body) // 透传响应是上游原文（SSE），不保证 JSON
 
 	// /v1/* 全部要求鉴权（含 /v1/models 与 /v1/cancel）。
 	req, _ := http.NewRequest(http.MethodGet, e.http.URL+"/v1/models", nil)
@@ -150,7 +151,7 @@ func TestCallerKeyExpiredRejected(t *testing.T) {
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
 	time.Sleep(350 * time.Millisecond) // 等过期时刻越过后再打（expiry 由运行时刻判定）
 
-	resp := e.postJSON("/v1/chat/completions", chatHelloBody,
+	resp := e.postJSON("/v1/responses", chatHelloBody,
 		map[string]string{"Authorization": "Bearer ck-soon"})
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("过期 key = %d，期望 401", resp.StatusCode)
@@ -180,8 +181,8 @@ func TestCallerScopeModelDenied(t *testing.T) {
 	})
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
 
-	resp := e.postJSON("/v1/chat/completions",
-		`{"model":"gpt-4o-2","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`,
+	resp := e.postJSON("/v1/responses",
+		`{"model":"gpt-4o-2","messages":[{"role":"user","content":"hi"}],"max_output_tokens":10}`,
 		map[string]string{"Authorization": "Bearer ck-alpha"})
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("模型超 scope = %d，期望 403", resp.StatusCode)
@@ -211,7 +212,7 @@ func TestCallerScopeEndpointDenied(t *testing.T) {
 	})
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
 
-	resp := e.postJSON("/v1/chat/completions", chatHelloBody,
+	resp := e.postJSON("/v1/responses", chatHelloBody,
 		map[string]string{"Authorization": "Bearer ck-alpha"})
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("端点超 scope = %d，期望 403", resp.StatusCode)
@@ -237,15 +238,15 @@ func TestCallerScopeTokenBudget(t *testing.T) {
 		},
 	})
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
-	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`
+	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_output_tokens":10}`
 
-	if resp := e.postJSON("/v1/chat/completions", body,
+	if resp := e.postJSON("/v1/responses", body,
 		map[string]string{"Authorization": "Bearer ck-alpha"}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("alpha 首发 = %d，期望 200", resp.StatusCode)
 	} else {
-		readBody(t, resp)
+		_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文（SSE）
 	}
-	resp2 := e.postJSON("/v1/chat/completions", body,
+	resp2 := e.postJSON("/v1/responses", body,
 		map[string]string{"Authorization": "Bearer ck-alpha"})
 	if resp2.StatusCode != http.StatusForbidden {
 		t.Fatalf("alpha 预算触顶 = %d，期望 403", resp2.StatusCode)
@@ -256,12 +257,12 @@ func TestCallerScopeTokenBudget(t *testing.T) {
 	}
 
 	// beta 预算独立 ⇒ 放行。
-	resp3 := e.postJSON("/v1/chat/completions", body,
+	resp3 := e.postJSON("/v1/responses", body,
 		map[string]string{"Authorization": "Bearer ck-beta"})
 	if resp3.StatusCode != http.StatusOK {
 		t.Fatalf("beta = %d，期望 200（预算按调用方独立）", resp3.StatusCode)
 	}
-	readBody(t, resp3)
+	_, _ = io.ReadAll(resp3.Body) // 透传响应是上游原文（SSE），不保证 JSON
 }
 
 // TestCallerIdentityHeadersStripped 断言伪造身份 header 不直通（AC-36 类四，F-37）：
@@ -273,7 +274,7 @@ func TestCallerIdentityHeadersStripped(t *testing.T) {
 	})
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
 
-	resp := e.postJSON("/v1/chat/completions", chatHelloBody, map[string]string{
+	resp := e.postJSON("/v1/responses", chatHelloBody, map[string]string{
 		"Authorization":    "Bearer ck-alpha",
 		"X-User-Id":        "admin",
 		"X-Org-Id":         "root-org",
@@ -284,7 +285,7 @@ func TestCallerIdentityHeadersStripped(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("带伪造身份头 = %d，期望 200（剥离后照常处理）", resp.StatusCode)
 	}
-	readBody(t, resp)
+	_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文（SSE）
 	got := e.up.lastHeaders()
 	for _, h := range []string{"X-User-Id", "X-Org-Id", "X-Role", "X-Tenant-Id", "X-Forwarded-User"} {
 		if v := got.Get(h); v != "" {
@@ -303,7 +304,7 @@ func TestCallerIdentityHeadersStrippedAtEntry(t *testing.T) {
 		seen = r.Header.Clone()
 		w.WriteHeader(http.StatusOK)
 	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	for _, h := range identityHeaders {
 		req.Header.Set(h, "forged")
 	}
@@ -335,23 +336,23 @@ func TestCallerAuditQuartetNoKey(t *testing.T) {
 	const corr = "corr-audit-123"
 
 	// 拒（错 key）。
-	resp := e.postJSON("/v1/chat/completions", chatHelloBody, map[string]string{
+	resp := e.postJSON("/v1/responses", chatHelloBody, map[string]string{
 		"Authorization":       "Bearer wrong-key-42",
 		"X-Client-Request-Id": corr,
 	})
 	readBody(t, resp)
 	// 允（有效 key）。
-	resp2 := e.postJSON("/v1/chat/completions", chatHelloBody, map[string]string{
+	resp2 := e.postJSON("/v1/responses", chatHelloBody, map[string]string{
 		"Authorization":       "Bearer ck-alpha",
 		"X-Client-Request-Id": corr,
 	})
-	readBody(t, resp2)
+	_, _ = io.ReadAll(resp2.Body) // 透传响应是上游原文（SSE）
 
 	decisions := logs.callerDecisions()
 	if len(decisions) < 2 {
 		t.Fatalf("审计判定行 = %d，期望 ≥2（一拒一允）", len(decisions))
 	}
-	// 判定行分两层：鉴权层 route = "POST /v1/chat/completions"，scope 层 route =
+	// 判定行分两层：鉴权层 route = "POST /v1/responses"，scope 层 route =
 	// "model@endpoint" —— 断言必须锚定到层，否则 scope 层的 allow 会掩盖鉴权层的
 	// 判定翻转（变异 M4 实测：鉴权 allow 翻 deny 全绿 ⇒ 恒真断言，当场收紧到层粒度）。
 	sawAuthDeny, sawAuthAllow := false, false
@@ -364,7 +365,7 @@ func TestCallerAuditQuartetNoKey(t *testing.T) {
 		if d["correlation_id"] != corr {
 			t.Errorf("correlation_id = %q，期望 %q（可关联到请求）", d["correlation_id"], corr)
 		}
-		if d["route"] != "POST /v1/chat/completions" {
+		if d["route"] != "POST /v1/responses" {
 			continue // scope 层判定行（model@endpoint）不在本断言面
 		}
 		switch d["decision"] {
@@ -410,12 +411,12 @@ func TestCallerRotationDualKey(t *testing.T) {
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
 
 	for _, key := range []string{"ck-old", "ck-new"} {
-		resp := e.postJSON("/v1/chat/completions", chatHelloBody,
+		resp := e.postJSON("/v1/responses", chatHelloBody,
 			map[string]string{"Authorization": "Bearer " + key})
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("轮换窗口 key %s = %d，期望 200", key, resp.StatusCode)
 		}
-		readBody(t, resp)
+		_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文（SSE）
 	}
 }
 
@@ -428,9 +429,9 @@ func TestCallerKeyDecoupledFromUpstreamToken(t *testing.T) {
 	})
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
 
-	resp := e.postJSON("/v1/chat/completions", chatHelloBody,
+	resp := e.postJSON("/v1/responses", chatHelloBody,
 		map[string]string{"Authorization": "Bearer ck-alpha", "X-Api-Key": "caller-extra-cred"})
-	readBody(t, resp)
+	_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文（SSE）
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("状态 = %d，期望 200", resp.StatusCode)
 	}
@@ -460,15 +461,15 @@ func TestCallerContractQuotaFromRegistry(t *testing.T) {
 		},
 	})
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
-	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`
+	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_output_tokens":10}`
 	auth := map[string]string{"Authorization": "Bearer ck-contract"}
 
-	if resp := e.postJSON("/v1/chat/completions", body, auth); resp.StatusCode != http.StatusOK {
+	if resp := e.postJSON("/v1/responses", body, auth); resp.StatusCode != http.StatusOK {
 		t.Fatalf("契约 key 首发 = %d，期望 200", resp.StatusCode)
 	} else {
-		readBody(t, resp)
+		_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文（SSE）
 	}
-	resp2 := e.postJSON("/v1/chat/completions", body, auth)
+	resp2 := e.postJSON("/v1/responses", body, auth)
 	if resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("契约 key 第二发 = %d，期望 429（契约桶扣穿）", resp2.StatusCode)
 	}
@@ -482,10 +483,10 @@ func TestCallerContractQuotaFromRegistry(t *testing.T) {
 
 	plain := map[string]string{"Authorization": "Bearer ck-plain"}
 	for i := 0; i < 3; i++ {
-		if resp := e.postJSON("/v1/chat/completions", body, plain); resp.StatusCode != http.StatusOK {
+		if resp := e.postJSON("/v1/responses", body, plain); resp.StatusCode != http.StatusOK {
 			t.Fatalf("未登记配额 key 第 %d 发 = %d，期望 200（⛔ 不套默认值）", i+1, resp.StatusCode)
 		} else {
-			readBody(t, resp)
+			_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文（SSE）
 		}
 	}
 }
@@ -505,13 +506,13 @@ func TestCallerIdentityFeedsBudget(t *testing.T) {
 		},
 	})
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
-	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`
+	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_output_tokens":10}`
 
-	resp := e.postJSON("/v1/chat/completions", body,
+	resp := e.postJSON("/v1/responses", body,
 		map[string]string{"Authorization": "Bearer ck-alpha"})
-	readBody(t, resp)
+	_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文（SSE）
 
-	resp2 := e.postJSON("/v1/chat/completions", body,
+	resp2 := e.postJSON("/v1/responses", body,
 		map[string]string{"Authorization": "Bearer ck-alpha"})
 	if resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("A 预算触顶 = %d，期望 429", resp2.StatusCode)
@@ -521,12 +522,12 @@ func TestCallerIdentityFeedsBudget(t *testing.T) {
 		t.Errorf("code = %q，期望 budget_exceeded", code)
 	}
 
-	resp3 := e.postJSON("/v1/chat/completions", body,
+	resp3 := e.postJSON("/v1/responses", body,
 		map[string]string{"Authorization": "Bearer ck-beta"})
 	if resp3.StatusCode != http.StatusOK {
 		t.Fatalf("B = %d，期望 200（预算按调用方独立累计）", resp3.StatusCode)
 	}
-	readBody(t, resp3)
+	_, _ = io.ReadAll(resp3.Body) // 透传响应是上游原文（SSE），不保证 JSON
 }
 
 // TestCallerConcurrencyGateUnit 断言调用方在途并发位的三态（⭐ 2026-11-26
@@ -574,15 +575,15 @@ func TestCallerConcurrencyLimitFromRegistry(t *testing.T) {
 	})
 	// 构造后 entry 带上限（直接查鉴权面 —— newEnv 内部装配，走一次请求验证不炸）
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
-	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`
+	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_output_tokens":10}`
 	auth := map[string]string{"Authorization": "Bearer ck-conc"}
-	if resp := e.postJSON("/v1/chat/completions", body, auth); resp.StatusCode != http.StatusOK {
+	if resp := e.postJSON("/v1/responses", body, auth); resp.StatusCode != http.StatusOK {
 		t.Fatalf("concurrency_limit=1 首发 = %d，期望 200（接线不破坏正常路径）", resp.StatusCode)
 	}
-	readBody(t, resp200OK(e, body, auth))
+	_, _ = io.ReadAll(resp200OK(e, body, auth).Body) // 透传响应是上游原文（SSE）
 }
 
 // resp200OK 是上面冒烟的第二次请求小工具（保持断言集中）。
 func resp200OK(e *env, body string, auth map[string]string) *http.Response {
-	return e.postJSON("/v1/chat/completions", body, auth)
+	return e.postJSON("/v1/responses", body, auth)
 }

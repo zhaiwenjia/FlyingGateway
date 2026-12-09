@@ -569,28 +569,28 @@ func (s *rawStream) nextEvent(t *testing.T) (string, error) {
 	}
 }
 
-// countContent 统计 SSE 事件块里的 chat.completion.chunk 内容分片（delta.content 非空）。
+// countContent 统计 SSE 事件块里的正文分片（非空 delta 计一片）。
+//
+// ⚠️ 2026-12-09：/v1/responses 已改原生透传，正文增量在 Responses 事件
+// （response.output_text.delta 的 delta）里，不再有 chat.completion.chunk。
+// 原先只认 chat 形状 ⇒ 对透传流恒返回 0（TestChatStreamJudgeContract 直接红）；
+// 同时让 SC-4「取消后不得再收到内容分片」变成恒真断言 —— 那条更危险。
 func countContent(blocks []string) int {
 	n := 0
 	for _, b := range blocks {
-		if !strings.Contains(b, "chat.completion.chunk") {
-			continue
-		}
-		var chunk map[string]any
 		for _, line := range strings.Split(b, "\n") {
-			if !strings.HasPrefix(line, "data: ") {
+			payload, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
 				continue
 			}
-			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk); err != nil {
+			var ev map[string]any
+			if json.Unmarshal([]byte(payload), &ev) != nil {
 				continue
 			}
-		}
-		choices, _ := chunk["choices"].([]any)
-		for _, c := range choices {
-			cm, _ := c.(map[string]any)
-			delta, _ := cm["delta"].(map[string]any)
-			if content, _ := delta["content"].(string); content != "" {
-				n++
+			if typ, _ := ev["type"].(string); typ == "response.output_text.delta" {
+				if delta, _ := ev["delta"].(string); delta != "" {
+					n++
+				}
 			}
 		}
 	}
@@ -759,7 +759,7 @@ func TestModelsAuthenticatedContract(t *testing.T) {
 // （统一 SDD 9.1：⛔ 不透传任意模型名）。
 func TestModelNotFoundReturns404(t *testing.T) {
 	e := newEnv(t, func(base string) []epSpec { return []epSpec{primaryEP(base)} }, nil, nil)
-	resp := e.postJSON("/v1/chat/completions", `{"model":"nope","messages":[{"role":"user","content":"hi"}]}`, nil)
+	resp := e.postJSON("/v1/responses", `{"model":"nope","messages":[{"role":"user","content":"hi"}]}`, nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("状态 = %d，期望 404", resp.StatusCode)
 	}

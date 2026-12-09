@@ -36,9 +36,14 @@ var responsesFlavor = nativeFlavor{
 		}
 		return usageFromPath(b, "response", "usage")
 	},
+	// 错误分类与 /v1/* 原口径一致：401/403 归 auth（鉴权/授权拒绝），5xx 归 upstream_error，
+	// 其余归 invalid_request —— 调用方按 type 分流处置，分类漂移会让重试策略跟着错。
 	errOut: func(w http.ResponseWriter, status int, code, message string) {
 		typ := "invalid_request"
-		if status >= 500 {
+		switch {
+		case status == http.StatusUnauthorized || status == http.StatusForbidden:
+			typ = "auth"
+		case status >= 500:
 			typ = "upstream_error"
 		}
 		writeError(w, status, typ, code, message)

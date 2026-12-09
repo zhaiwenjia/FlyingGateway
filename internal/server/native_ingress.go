@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zhaiwenjia/FlyingGateway/internal/adapter"
 	"github.com/zhaiwenjia/FlyingGateway/internal/core"
 	"github.com/zhaiwenjia/FlyingGateway/internal/cost"
 	gwerrors "github.com/zhaiwenjia/FlyingGateway/internal/errors"
@@ -122,8 +121,15 @@ func (s *Server) handleNativeIngress(w http.ResponseWriter, r *http.Request, f n
 	defer s.cancels.finish(h)
 	h.setExecTarget(ep.ProviderName, ep.UpstreamModel)
 
-	// 上下文判定：估算口径与 /v1/* 同一条（UTF-8 字节数折半向上取整 ⇒ 保守上界）。
-	estInput := (len(body) + 1) / 2
+	// 上下文判定与限流的输入估算：**只算文本内容**（UTF-8 字节数折半向上取整 ⇒ 保守上界）。
+	// ⚠️【修复 2026-12-09】不能拿整段 body 的字节数当输入用量：
+	// 现象：caller 配额/预算用例实测「每请求预估 13」变成 4000+，首发即 403/429。
+	// 根因：JSON 键名、标点、model 名等骨架占了 body 的大头，把它们算成 token 会让
+	// 每个请求都被高估十几倍 ⇒ 配额被系统性提前扣穿。
+	// 为什么不这么修：单纯改测试配额会把「估算口径错」掩盖成「测试参数不够大」。
+	// 不修会怎样：所有调用方的配额与预算按 10 倍以上速度消耗，线上表现为「配额莫名用尽」。
+	guardText := nativeGuardText(body)
+	estInput := (len(guardText) + 1) / 2
 	outCap := f.maxOut(body)
 	if outCap <= 0 {
 		outCap = ep.MaxOutputTokens
@@ -135,7 +141,7 @@ func (s *Server) handleNativeIngress(w http.ResponseWriter, r *http.Request, f n
 	}
 
 	est := int64(estInput + outCap)
-	if !s.checkIngressGovernance(w, r, model, ep, est, nativeGuardText(body)) {
+	if !s.checkIngressGovernance(w, r, model, ep, est, guardText, f.errOut) {
 		return
 	}
 
@@ -217,19 +223,6 @@ func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *exe
 		defer group.release()
 	}
 
-	payload, waitHint, detail := buildUpstreamAuth(s.pools, nativeAuthScheme(f.protocol), ep.CredentialRef, est, s.maxTokenWait)
-	if detail != nil {
-		if waitHint > 0 {
-			h.setRetryAfterHint(waitHint)
-			h.setWaitPhase("rate_limited")
-		}
-		brk.RecordNeutral(time.Now())
-		s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
-		s.writeFinalError(w, h, detail)
-		return
-	}
-	defer payload.release()
-
 	upURL := f.urlOf(ep)
 	if err := security.ValidateEgressURL(upURL, s.allowLoopback); err != nil {
 		detail := gwerrors.New(core.ErrInvalidRequest, http.StatusBadGateway, "egress_denied", security.Redact(err.Error()))
@@ -239,26 +232,83 @@ func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *exe
 		return
 	}
 
-	attemptCtx, cancelAttempt := context.WithTimeout(withUpstreamAuth(h.ctx, payload), secondsToDuration(ep.TimeoutS))
-	defer cancelAttempt()
+	// 令牌轮换（原 chat 管线的核心能力，透传层必须保留）：上游 429 且池内还有
+	// 未冷却令牌 ⇒ 换下一把重打，上界 = 池内令牌数（每令牌每轮至多一次）。
+	// ⛔ 不换端点、不换模型 —— 那是 NGAS 的职责。
+	// ⚠️ 2026-12-09：删 execute.go 时轮换一并丢失，tokenpool 四条用例当场红。
+	rotations := s.poolSize(ep.CredentialRef)
+	var (
+		resp    *http.Response
+		payload *upstreamAuth
+		err     error
+	)
+	var cancelAttempt context.CancelFunc
+	defer func() {
+		if cancelAttempt != nil {
+			cancelAttempt()
+		}
+	}()
+	for attempt := 0; ; attempt++ {
+		var waitHint time.Duration
+		var detail *core.ErrorDetail
+		payload, waitHint, detail = buildUpstreamAuth(s.pools, nativeAuthScheme(f.protocol), ep.CredentialRef, est, s.maxTokenWait)
+		if detail != nil {
+			if waitHint > 0 {
+				h.setRetryAfterHint(waitHint)
+				h.setWaitPhase("rate_limited")
+			}
+			brk.RecordNeutral(time.Now())
+			s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
+			s.writeFinalError(w, h, detail)
+			return
+		}
 
-	req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, upURL, bytes.NewReader(body))
-	if err != nil {
-		detail := gwerrors.New(core.ErrInvalidRequest, http.StatusBadRequest, "request_build_failed", security.Redact(err.Error()))
-		brk.RecordNeutral(time.Now())
-		s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
-		s.writeFinalError(w, h, detail)
-		return
-	}
-	copyForwardHeaders(req.Header, r.Header)
-	req.Header.Set("Content-Type", "application/json")
-	// 流式必须显式声明：不声明时部分上游会按非流式回整包。
-	if stream {
-		req.Header.Set("Accept", "text/event-stream")
-	}
+		attemptCtx, ca := context.WithTimeout(withUpstreamAuth(h.ctx, payload), secondsToDuration(ep.TimeoutS))
+		cancelAttempt = ca
+		var req *http.Request
+		req, err = http.NewRequestWithContext(attemptCtx, http.MethodPost, upURL, bytes.NewReader(body))
+		if err != nil {
+			ca()
+			payload.release()
+			detail := gwerrors.New(core.ErrInvalidRequest, http.StatusBadRequest, "request_build_failed", security.Redact(err.Error()))
+			brk.RecordNeutral(time.Now())
+			s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
+			s.writeFinalError(w, h, detail)
+			return
+		}
+		copyForwardHeaders(req.Header, r.Header)
+		req.Header.Set("Content-Type", "application/json")
+		// 流式必须显式声明：不声明时部分上游会按非流式回整包。
+		if stream {
+			req.Header.Set("Accept", "text/event-stream")
+		}
 
-	h.markUpstreamStarted()
-	resp, err := http.DefaultClient.Do(req)
+		h.markUpstreamStarted()
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			ca()
+			payload.release()
+			d := gwerrors.FromTransportError(core.ProviderUnknown, err, "")
+			if h.isCancelled() || d.Category == core.ErrCancelled {
+				d = gwerrors.New(core.ErrCancelled, http.StatusBadGateway, "cancelled", "执行已取消")
+				s.finishNative(span, h, ep, model, caller, nil, "cancelled", d, startTime)
+				return
+			}
+			brk.RecordFailure(time.Now())
+			h.markTeardownReason(teardownReasonFor(d))
+			s.finishNative(span, h, ep, model, caller, nil, "failed", d, startTime)
+			s.writeFinalError(w, h, d)
+			return
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < rotations && s.poolHasUncool(ep.CredentialRef) {
+			ca()
+			payload.release()
+			_ = resp.Body.Close()
+			continue
+		}
+		break
+	}
+	defer payload.release()
 	if err != nil {
 		d := gwerrors.FromTransportError(core.ProviderUnknown, err, "")
 		if h.isCancelled() || d.Category == core.ErrCancelled {
@@ -272,7 +322,14 @@ func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *exe
 		s.writeFinalError(w, h, d)
 		return
 	}
-	defer resp.Body.Close()
+	// 上游响应体关闭即「上游已收口」：defer 里先关 body 再落标记。
+	// ⚠️【修复 2026-12-09】不标记会让取消快照的 gateway.cancel.upstream_closed 永远 false
+	// （实测 TestSC1 直接红）—— 该字段是「真的关了上游」的唯一证据，缺了它 SC-3/SC-8 无从判断。
+	// 根因：标记原先写在 chat 管线的帧循环 finally 里，透传引擎另写一份时漏了。
+	defer func() {
+		_ = resp.Body.Close()
+		h.markUpstreamClosed()
+	}()
 
 	if h.isCancelled() {
 		d := gwerrors.New(core.ErrCancelled, http.StatusBadGateway, "cancelled", "执行已取消")
@@ -303,9 +360,14 @@ func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *exe
 	w.Header().Set("X-Gateway-Endpoint", ep.Name)
 
 	if stream || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		s.copyNativeStream(w, h, resp, ep, f)
+		streamDetail := s.copyNativeStream(w, h, resp, ep, f)
 		u := h.finalUsage()
-		d := (*core.ErrorDetail)(nil)
+		d := streamDetail
+		if d != nil {
+			// 流内失败（response.failed）也要落收口原因，否则 span 的
+			// gateway.cancel.reason 为空、失败在可观测面上被记成正常完成。
+			h.markTeardownReason(teardownReasonFor(d))
+		}
 		if h.isCancelled() {
 			d = gwerrors.New(core.ErrCancelled, http.StatusBadGateway, "cancelled", "执行已取消")
 		}
@@ -343,8 +405,16 @@ func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *exe
 }
 
 // copyNativeStream 流式：边读边写（每行一次 flush），旁路抽最后一帧 usage。
+// 返回值：流内失败事件对应的错误明细（正常终态 ⇒ nil）。
+// ⚠️【修复 2026-12-09】response.failed 是**上游失败**，不是正常收口。
+// 现象：TestSC8 的 upstream_error 子用例报「未导出 gateway.cancel.reason=upstream_error 的 span」。
+// 根因：本函数把 response.failed 与 response.completed 一样当作终态直接返回，
+//
+//	span 落成 completed、reason 为空 —— 上游明确说失败了，网关却记成功。
+//
+// 不修会怎样：上游失败在可观测面上被记成正常完成，失败率统计永远偏低。
 func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *http.Response,
-	ep *registry.Endpoint, f nativeFlavor) {
+	ep *registry.Endpoint, f nativeFlavor) *core.ErrorDetail {
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "text/event-stream")
 	}
@@ -356,17 +426,51 @@ func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *ht
 
 	br := bufio.NewReaderSize(resp.Body, 32<<10)
 	var last *core.Usage
+	// clientGone 标记「客户端已断开但窗口未到期」：此后只解码计费、不转发。
+	clientGone := false
+	// ⚠️【修复 2026-12-09】落账必须用 defer，不能放在循环之后。
+	// 现象：预算触顶用例实测「第二次仍 200」（TestCallerScopeTokenBudget / TestCallerIdentityFeedsBudget）。
+	// 根因：下方终态事件（response.completed / message_stop）命中后直接 return，跳过了循环之后的
+	//   setFinalUsage ⇒ 流式请求的 usage 从未落账 ⇒ Record 不执行 ⇒ 预算永远停在 0。
+	// 为什么不在 budget.go 里改：Allow 只读已用值、Record 累加实际，本来就是「按结算算」；
+	//   改它只会把「用量没记账」掩盖成「预算参数不对」。
+	// 不修会怎样：所有流式请求的 token 不计入预算与计费日志（成本与配额都失真）。
+	defer func() {
+		if last != nil {
+			h.setFinalUsage(last)
+		}
+	}()
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
+			// ⚠️【修复 2026-12-09】每读一帧必须计数：FramesRead 是「窗口内连接保持打开、
+			// 继续解码」的唯一观测量（TestCancelGracePeriodDeferred 断言它 > 2）。
+			// 漏调时恒为 0 ⇒ 延迟取消的「继续解码不转发」无法自证（实测该用例直接红）。
+			h.noteFrameRead()
 			if u := s.usageOfBody(ep, f, sseDataPayload(line)); u != nil {
 				last = u
 			}
-			if _, werr := w.Write(line); werr != nil {
-				h.trigger(reasonClientDisconnect, false)
-				return
+			// ⚠️【修复 2026-12-09】写失败不能立即 return，否则延迟取消窗口整体失效。
+			// 现象：TestCancelGracePeriodDeferred 报「执行快照未就绪」——客户端断连后
+			//   本函数立刻返回，请求级 finally 把注册表条目收口删除，窗口从未存在。
+			// 根因：cancel_grace_period > 0 的语义是「断连后上游保持打开、继续解码与计费、
+			//   ⛔ 不向客户端转发」，而这里把「写失败」直接当成执行结束。
+			// 为什么这么修：写失败后置 clientGone 继续读，窗口内 isCancelPending() 为真
+			//   ⇒ 不转发；窗口到期 h.isCancelled() 为真 ⇒ 退出。
+			// 不修会怎样：延迟取消窗口配置形同虚设，且取消路径的持续计费口径失真。
+			// ⚠️【修复 2026-12-09】已取消就绝不能再转发（SC-4：tokens_after_cancel 必须为 0）。
+			// 现象：countContent 认对 Responses 事件后，SC-4 实测取消后仍收到 1 个内容分片。
+			// 根因：取消检查在循环尾部，而写动作在检查之前 —— 取消生效后仍会多写一帧。
+			if !clientGone && !h.isCancelPending() && !h.isCancelled() {
+				if _, werr := w.Write(line); werr != nil {
+					h.trigger(reasonClientDisconnect, false)
+					clientGone = true
+				} else {
+					flush(w)
+					// 每转发一帧都要记数：SC-4 断言「取消点前已转发帧」，取消后必须为 0。
+					h.noteFrameForwarded(int64((len(line) + 1) / 2))
+				}
 			}
-			flush(w)
 			// ⚠️【修复 2026-12-09】必须识别协议终态事件并主动收口。
 			// 现象：上游回完 response.completed / message_stop 后不关流（实测假上游按
 			// 「回放后挂住」模拟），客户端一直等 EOF ⇒ 挂到 attempt 超时（5s）才结束；
@@ -378,19 +482,21 @@ func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *ht
 			// 不修会怎样：任何「发完终态但保持连接」的上游都会让请求挂到超时，
 			// 表现为「网关偶发 5xx/超时」，而日志里上游其实是成功的。
 			if nativeStreamTerminal(sseDataPayload(line)) {
-				return
+				if nativeStreamFailed(sseDataPayload(line)) {
+					return gwerrors.New(core.ErrUpstreamError, http.StatusBadGateway,
+						"upstream_stream_failed", "上游流内失败事件（response.failed / error）")
+				}
+				return nil
 			}
 		}
 		if err != nil {
 			break
 		}
 		if h.isCancelled() {
-			return
+			return nil
 		}
 	}
-	if last != nil {
-		h.setFinalUsage(last)
-	}
+	return nil
 }
 
 // nativeStreamTerminal 判断一帧是否为协议终态事件（收到即表示本条流已结束）。
@@ -415,6 +521,22 @@ func nativeStreamTerminal(data []byte) bool {
 	}
 }
 
+// nativeStreamFailed 判断终态事件是否表示**上游失败**（而非正常收口）。
+func nativeStreamFailed(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	var ev map[string]json.RawMessage
+	if json.Unmarshal(data, &ev) != nil {
+		return false
+	}
+	var typ string
+	if json.Unmarshal(ev["type"], &typ) != nil {
+		return false
+	}
+	return typ == "response.failed" || typ == "error"
+}
+
 // sseDataPayload 取 data: 行的负载（非 data 行 ⇒ nil）。
 func sseDataPayload(line []byte) []byte {
 	payload := bytes.TrimSpace(line)
@@ -432,6 +554,15 @@ func sseDataPayload(line []byte) []byte {
 // finishNative 收口一次透传执行：记用量/费用、指标、span。
 func (s *Server) finishNative(span *telemetry.Span, h *execHandle, ep *registry.Endpoint,
 	model, caller string, u *core.Usage, result string, detail *core.ErrorDetail, start time.Time) {
+	// ⚠️【修复 2026-12-09】span 收口前必须先落「上游已收口」标记。
+	// 现象：SC-3 / SC-6 实测 gateway.cancel.upstream_closed = false、detected_latency_ms 缺失。
+	// 根因：标记原先只写在 runNativeIngress 的 defer 里，而 defer 在本函数（span 收口）
+	//   之后才执行 ⇒ span 落属性时读到的是旧快照。
+	// 为什么在这里而不是提前关 body：本函数是「本次执行已结束」的唯一收口点，
+	//   markUpstreamClosed 幂等，defer 里再调一次无副作用。
+	// 不修会怎样：取消路径的 upstream_closed 与 detected_latency 恒为 false/0，
+	//   SC-3/SC-8 的可观测口径整体失真。
+	h.markUpstreamClosed()
 	s.recordUpstreamUsage(h, ep, model, caller, u, start)
 	s.observeNative(ep, model, u, result)
 	s.endNativeSpan(span, h, detail)
@@ -533,14 +664,14 @@ func (s *Server) startNativeSpan(ep *registry.Endpoint, model, label string, str
 // ⚠️ Messages 必须同时带 anthropic-version：Anthropic 对该头是**必填**，缺了它上游直接 400。
 // 旧 adapter 用 AuthScheme.ExtraHeaders 携带同一份头；透传层不构造适配器 ⇒ 必须在这里补，
 // 否则「鉴权过了但版本头缺失」会伪装成上游协议错误（2026-12-09 实测该断言直接红）。
-func nativeAuthScheme(protocol string) adapter.AuthScheme {
+func nativeAuthScheme(protocol string) authScheme {
 	if protocol == registry.ProtocolMessages {
-		return adapter.AuthScheme{
+		return authScheme{
 			HeaderName:   "X-Api-Key",
 			ExtraHeaders: map[string]string{"anthropic-version": "2023-06-01"},
 		}
 	}
-	return adapter.AuthScheme{HeaderName: "Authorization", Prefix: "Bearer "}
+	return authScheme{HeaderName: "Authorization", Prefix: "Bearer "}
 }
 
 // usageFromPath 按路径取嵌套 JSON 字段（如 ["response","usage"]），取不到 ⇒ nil。

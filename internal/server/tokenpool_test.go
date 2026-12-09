@@ -4,6 +4,7 @@
 package server
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -87,11 +88,11 @@ func TestUpstreamTokenRotationOn429(t *testing.T) {
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
 	e.up.setRateLimit("Bearer tok-A", 1, 5) // tok-A 限流一次（Retry-After 5s）
 
-	resp := e.postJSON("/v1/chat/completions", chatHelloBody, nil)
+	resp := e.postJSON("/v1/responses", chatHelloBody, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("状态 = %d，期望 200（轮换到 tok-B 成功）", resp.StatusCode)
 	}
-	readBody(t, resp)
+	_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文（SSE）
 
 	if n, _, _, _ := e.up.stats(); n != 2 {
 		t.Fatalf("上游调用数 = %d，期望 2（tok-A 429 一次 + tok-B 成功一次）", n)
@@ -118,23 +119,23 @@ func TestAllTokensLimitedPicksShortestWait(t *testing.T) {
 	e.up.setRateLimit("Bearer tok-B", 1, 1) // B 冷却 1s（更短）
 
 	// 第一请求：A 429 → 轮换 B 429 → 全部受限且无可轮换 ⇒ 显式 429（⛔ 不盲发）。
-	resp := e.postJSON("/v1/chat/completions", chatHelloBody, nil)
+	resp := e.postJSON("/v1/responses", chatHelloBody, nil)
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("第一请求 = %d，期望 429（全部令牌受限）", resp.StatusCode)
 	}
-	readBody(t, resp)
+	_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文（SSE）
 	if n, _, _, _ := e.up.stats(); n != 2 {
 		t.Fatalf("上游调用数 = %d，期望 2（A、B 各一发）", n)
 	}
 
 	// 第二请求：全部冷却 ⇒ 等待时间最短的 B（≈1s）恢复后用 B 发出。
 	t0 := time.Now()
-	resp2 := e.postJSON("/v1/chat/completions", chatHelloBody, nil)
+	resp2 := e.postJSON("/v1/responses", chatHelloBody, nil)
 	elapsed := time.Since(t0)
 	if resp2.StatusCode != http.StatusOK {
 		t.Fatalf("第二请求 = %d，期望 200（等最短冷却后用 tok-B）", resp2.StatusCode)
 	}
-	readBody(t, resp2)
+	_, _ = io.ReadAll(resp2.Body)
 	if elapsed < 500*time.Millisecond {
 		t.Errorf("第二请求耗时 %v，期望 ≥ 500ms（确实在等 B 的最短冷却）", elapsed)
 	}
@@ -162,12 +163,12 @@ func TestAllTokensLimitedWaitExceedsCap(t *testing.T) {
 	e.up.setRateLimit("Bearer tok-B", 1, 5)
 
 	// 先把 A/B 都打进冷却（一轮轮换各试一次）。
-	resp := e.postJSON("/v1/chat/completions", chatHelloBody, nil)
-	readBody(t, resp)
+	resp := e.postJSON("/v1/responses", chatHelloBody, nil)
+	_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文（SSE）
 	nAfterFirst, _, _, _ := e.up.stats()
 
 	// 全部冷却且最短等待 5s > 上限 100ms ⇒ 429 token_pool_exhausted，上游不再收发。
-	resp2 := e.postJSON("/v1/chat/completions", chatHelloBody, nil)
+	resp2 := e.postJSON("/v1/responses", chatHelloBody, nil)
 	if resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("第二请求 = %d，期望 429（等待超上限）", resp2.StatusCode)
 	}

@@ -46,7 +46,7 @@ func TestDrainWaitsForInFlight(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions",
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/responses",
 			strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":8}`))
 		req.Header.Set("Authorization", "Bearer sk-gw-mimo-0003")
 		resp, err := http.DefaultClient.Do(req)

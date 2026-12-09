@@ -30,7 +30,7 @@ func staticCallerForTest(name, key string) registry.Caller {
 			KeyHash:   sha256hex(key),
 			ExpiresAt: time.Now().Add(time.Hour),
 		}},
-		Scope: registry.CallerScope{Models: []string{"m"}, Endpoints: []string{"/v1/chat/completions"}},
+		Scope: registry.CallerScope{Models: []string{"m"}, Endpoints: []string{"/v1/responses"}},
 	}
 }
 
@@ -42,7 +42,7 @@ func serveWith(ca *callerAuth, key string) (*httptest.ResponseRecorder, string) 
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}

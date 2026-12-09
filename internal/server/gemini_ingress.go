@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zhaiwenjia/FlyingGateway/internal/adapter"
 	"github.com/zhaiwenjia/FlyingGateway/internal/core"
 	gwerrors "github.com/zhaiwenjia/FlyingGateway/internal/errors"
 	"github.com/zhaiwenjia/FlyingGateway/internal/registry"
@@ -164,7 +163,7 @@ func (s *Server) handleGeminiIngress(w http.ResponseWriter, r *http.Request) {
 
 	// 治理（上游请求之前）：scope / 限流 / 预算 / 护栏。护栏文本从原生请求体只读抽取。
 	est := int64(estInput + outCap)
-	if !s.checkIngressGovernance(w, r, model, ep, est, geminiGuardrailText(body)) {
+	if !s.checkIngressGovernance(w, r, model, ep, est, geminiGuardrailText(body), writeGeminiError) {
 		return
 	}
 
@@ -261,7 +260,14 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 		s.writeFinalError(w, h, d)
 		return
 	}
-	defer resp.Body.Close()
+	// 上游响应体关闭即「上游已收口」：defer 里先关 body 再落标记。
+	// ⚠️【修复 2026-12-09】不标记会让取消快照的 gateway.cancel.upstream_closed 永远 false
+	// （实测 TestSC1 直接红）—— 该字段是「真的关了上游」的唯一证据，缺了它 SC-3/SC-8 无从判断。
+	// 根因：标记原先写在 chat 管线的帧循环 finally 里，透传引擎另写一份时漏了。
+	defer func() {
+		_ = resp.Body.Close()
+		h.markUpstreamClosed()
+	}()
 
 	if h.isCancelled() {
 		d := gwerrors.New(core.ErrCancelled, http.StatusBadGateway, "cancelled", "执行已取消")
@@ -483,8 +489,15 @@ func copyForwardHeaders(dst, src http.Header) {
 		if isHopByHop(k) {
 			continue
 		}
+		// ⚠️【修复 2026-12-09】调用方凭据类头必须全部剥离，不能只剥 Authorization。
+		// 现象：TestCallerKeyDecoupledFromUpstreamToken 实测上游收到 X-Api-Key=caller-extra-cred
+		// （调用方自己塞的头），而供应商 key 本应由 authTransport 按 ctx 注入。
+		// 根因：剥离清单只列了 Authorization 与 x-goog-api-key，漏了 x-api-key / api-key
+		// —— 这两者在 OpenAI / Anthropic / 国内兼容形态里都是凭据头。
+		// 为什么不这么修：靠「上游不认识这个头就无害」是赌博，调用方凭据出网即失去隔离边界。
+		// 不修会怎样：调用方可以把自己的 key 送到供应商侧（泄露），也能伪装成网关转发的凭据。
 		switch strings.ToLower(k) {
-		case "authorization", geminiAPIKeyHeader, "host", "content-length":
+		case "authorization", "x-api-key", "api-key", geminiAPIKeyHeader, "host", "content-length":
 			continue
 		}
 		if isIdentityHeader(k) {
@@ -530,20 +543,25 @@ func copyResponseHeaders(dst, src http.Header) {
 
 // geminiAuthScheme 是 Gemini 的上游鉴权形态（x-goog-api-key 头，无前缀）。
 // 与 adapter.geminiAdapter.AuthScheme 同口径 —— 这里是薄层，不构造适配器实例。
-func geminiAuthScheme() adapter.AuthScheme {
-	return adapter.AuthScheme{HeaderName: geminiAPIKeyHeader}
+func geminiAuthScheme() authScheme {
+	return authScheme{HeaderName: geminiAPIKeyHeader}
 }
 
 // checkIngressGovernance 是透传入口的治理（与 /v1/* 的 checkGovernance 同口径，
 // 差别只在「请求是原生 body」⇒ 模型名与护栏文本由调用方先抽好传入）。
+// errOut 是调用方协议的错误出口：治理拒绝必须按**入站协议**的形状返回，
+// ⚠️ 2026-12-09 实测缺陷：此处原先硬编码 Gemini 错误形状，Responses 入口被拒时
+// 调用方按 OpenAI 形状解析拿到空 code（用例 TestCallerScopeModelDenied 直接红）。
+// 不修会怎样：所有 scope / 预算 / 护栏拒绝在非 Gemini 入口上退化成「无法识别的错误」。
 func (s *Server) checkIngressGovernance(w http.ResponseWriter, r *http.Request, model string,
-	ep *registry.Endpoint, est int64, guardText string) bool {
+	ep *registry.Endpoint, est int64, guardText string,
+	errOut func(http.ResponseWriter, int, string, string)) bool {
 	caller := callerIdentityOf(r)
 
 	if ce := callerEntryOf(r); ce != nil {
 		if reason := ce.scopeCheck(model, ep.Name, est); reason != "" {
 			s.callers.audit(caller, model+"@"+ep.Name, "deny", reason, clientRequestID(r))
-			writeGeminiError(w, http.StatusForbidden, "PERMISSION_DENIED", reason)
+			errOut(w, http.StatusForbidden, "scope_exceeded", reason)
 			return false
 		}
 		s.callers.audit(caller, model+"@"+ep.Name, "allow", "in scope", clientRequestID(r))
@@ -565,13 +583,13 @@ func (s *Server) checkIngressGovernance(w http.ResponseWriter, r *http.Request, 
 	}
 	if s.budget != nil {
 		if err := s.budget.Allow(caller, est); err != nil {
-			writeGeminiError(w, http.StatusTooManyRequests, "RESOURCE_EXHAUSTED", security.Redact(err.Error()))
+			errOut(w, http.StatusTooManyRequests, "budget_exceeded", security.Redact(err.Error()))
 			return false
 		}
 	}
 	if s.guardrail != nil {
 		if err := s.guardrail.Check(r.Context(), guardText); err != nil {
-			writeGeminiError(w, http.StatusForbidden, "PERMISSION_DENIED", security.Redact(err.Error()))
+			errOut(w, http.StatusForbidden, "content_policy", security.Redact(err.Error()))
 			return false
 		}
 	}
@@ -585,7 +603,7 @@ func (s *Server) startGeminiSpan(ep *registry.Endpoint, model, method string) *t
 	span.SetAttr(telemetry.AttrRequestModel, model)
 	span.SetAttr(telemetry.AttrResponseModel, ep.UpstreamModel)
 	span.SetAttr(telemetry.AttrGatewayProvider, ep.ProviderName)
-	span.SetAttr(telemetry.AttrGatewayShape, string(adapter.ShapeGeminiNative))
+	span.SetAttr(telemetry.AttrGatewayShape, "gemini_native")
 	span.SetAttr(telemetry.AttrGatewayDetectConfidence, core.ConfidenceHigh.String())
 	if method == geminiMethodStream {
 		span.SetAttr(telemetry.AttrRequestStream, true)

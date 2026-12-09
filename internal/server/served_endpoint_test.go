@@ -40,7 +40,7 @@ func newEndpointHeaderServer(t *testing.T, eps []epSpec) *httptest.Server {
 
 func postChat(t *testing.T, url, body string) *http.Response {
 	t.Helper()
-	resp, err := http.Post(url+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	resp, err := http.Post(url+"/v1/responses", "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("请求失败: %v", err)
 	}
