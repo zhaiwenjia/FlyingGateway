@@ -21,7 +21,7 @@
     },
     {
       "name": "Zhipu/GLM-5.3-Flash",
-      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "base_url": "https://open.bigmodel.cn/api/v1",
       "model": "Zhipu/GLM-5.3-Flash",
       "upstream_model": "glm-5.3-flash",
       "provider_name": "zhipu",
@@ -52,24 +52,6 @@
         "supports_vision": false
       },
       "credential_ref": "DEEPSEEK_API_KEY",
-      "timeout_s": 600,
-      "priority": 0
-    },
-    {
-      "name": "Moonshot/Kimi-K3.1-Pro",
-      "base_url": "https://api.moonshot.cn/v1",
-      "model": "Moonshot/Kimi-K3.1-Pro",
-      "upstream_model": "kimi-k3.1-pro",
-      "provider_name": "moonshot",
-      "protocol": "responses",
-      "context_window": 1048576,
-      "max_output_tokens": 131072,
-      "capabilities": {
-        "supports_tools": true,
-        "supports_stream": true,
-        "supports_vision": true
-      },
-      "credential_ref": "MOONSHOT_API_KEY",
       "timeout_s": 600,
       "priority": 0
     },
@@ -129,7 +111,7 @@
     },
     {
       "name": "Zhipu/GLM-5.3",
-      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "base_url": "https://open.bigmodel.cn/api/v1",
       "model": "Zhipu/GLM-5.3",
       "upstream_model": "glm-5.3",
       "provider_name": "zhipu",
