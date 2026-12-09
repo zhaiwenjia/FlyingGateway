@@ -7,6 +7,7 @@
       "model": "Qwen/Qwen3.8-Flash",
       "upstream_model": "qwen3.8-flash",
       "provider_name": "qwen",
+      "protocol": "responses",
       "context_window": 1000000,
       "max_output_tokens": 131072,
       "capabilities": {
@@ -24,6 +25,7 @@
       "model": "Zhipu/GLM-5.3-Flash",
       "upstream_model": "glm-5.3-flash",
       "provider_name": "zhipu",
+      "protocol": "responses",
       "context_window": 1048576,
       "max_output_tokens": 131072,
       "capabilities": {
@@ -41,6 +43,7 @@
       "model": "DeepSeek/DeepSeek-V4.1-Flash",
       "upstream_model": "deepseek-flash",
       "provider_name": "deepseek",
+      "protocol": "responses",
       "context_window": 1048576,
       "max_output_tokens": 393216,
       "capabilities": {
@@ -58,6 +61,7 @@
       "model": "Moonshot/Kimi-K3.1-Pro",
       "upstream_model": "kimi-k3.1-pro",
       "provider_name": "moonshot",
+      "protocol": "responses",
       "context_window": 1048576,
       "max_output_tokens": 131072,
       "capabilities": {
@@ -75,6 +79,7 @@
       "model": "Xiaomi/MiMo-V2.6-Flash",
       "upstream_model": "mimo-v2.6-flash",
       "provider_name": "xiaomi",
+      "protocol": "responses",
       "context_window": 1048576,
       "max_output_tokens": 131072,
       "capabilities": {
@@ -92,6 +97,7 @@
       "model": "MiniMax/MiniMax-M3.1-Flash",
       "upstream_model": "MiniMax-M3.1-Flash",
       "provider_name": "minimax",
+      "protocol": "responses",
       "context_window": 1000000,
       "max_output_tokens": 524288,
       "capabilities": {
@@ -109,6 +115,7 @@
       "model": "OpenAI/GPT-6-Luna",
       "upstream_model": "gpt-6-luna",
       "provider_name": "openai",
+      "protocol": "responses",
       "context_window": 1050000,
       "max_output_tokens": 128000,
       "capabilities": {
@@ -126,6 +133,7 @@
       "model": "Zhipu/GLM-5.3",
       "upstream_model": "glm-5.3",
       "provider_name": "zhipu",
+      "protocol": "responses",
       "context_window": 1048576,
       "max_output_tokens": 131072,
       "capabilities": {
@@ -143,6 +151,7 @@
       "model": "Xiaomi/MiMo-V2.6-Pro",
       "upstream_model": "mimo-v2.6-pro",
       "provider_name": "xiaomi",
+      "protocol": "responses",
       "context_window": 1048576,
       "max_output_tokens": 131072,
       "capabilities": {
@@ -160,6 +169,7 @@
       "model": "MiniMax/MiniMax-M4",
       "upstream_model": "MiniMax-M4",
       "provider_name": "minimax",
+      "protocol": "responses",
       "context_window": 1000000,
       "max_output_tokens": 262144,
       "capabilities": {
@@ -177,6 +187,7 @@
       "model": "Qwen/Qwen4-Max",
       "upstream_model": "qwen4-max",
       "provider_name": "qwen",
+      "protocol": "responses",
       "context_window": 1000000,
       "max_output_tokens": 262144,
       "capabilities": {

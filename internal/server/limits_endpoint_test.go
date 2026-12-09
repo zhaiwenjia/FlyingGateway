@@ -54,11 +54,6 @@ func loadEndpointRegistryCaps(t *testing.T, refs []string, caps []int64) *regist
 		chosen = append(chosen, ep)
 	}
 	doc["endpoints"] = chosen
-	if chain, ok := doc["fallback_chains"].(map[string]any); ok {
-		for k := range chain {
-			delete(chain, k)
-		}
-	}
 	out, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatalf("临时配置序列化失败: %v", err)

@@ -3,6 +3,8 @@
 
 package core
 
+import "fmt"
+
 // Provider 是供应商枚举（统一 SDD 3.3）。
 type Provider int
 
@@ -20,6 +22,50 @@ const (
 	ProviderGemini
 	ProviderOllama
 )
+
+// ParseProvider 按注册表 provider_name 解析供应商枚举（未知 ⇒ 显式报错，⛔ 不静默兜底）。
+func ParseProvider(name string) (Provider, error) {
+	switch name {
+	case "openai":
+		return ProviderOpenAI, nil
+	case "anthropic":
+		return ProviderAnthropic, nil
+	case "deepseek":
+		return ProviderDeepSeek, nil
+	case "moonshot":
+		return ProviderMoonshot, nil
+	case "zhipu":
+		return ProviderZhipu, nil
+	case "qwen":
+		return ProviderQwen, nil
+	case "minimax":
+		return ProviderMiniMax, nil
+	case "xiaomi":
+		return ProviderXiaomi, nil
+	case "xai":
+		return ProviderXAI, nil
+	case "gemini":
+		return ProviderGemini, nil
+	case "ollama":
+		return ProviderOllama, nil
+	default:
+		return ProviderUnknown, fmt.Errorf("core: 未知供应商 %q", name)
+	}
+}
+
+// ParseAPIShape 按注册表 protocol 解析上游形状（responses / messages / gemini）。
+func ParseAPIShape(protocol string) (APIShape, error) {
+	switch protocol {
+	case "responses":
+		return APIShapeOpenAIResponses, nil
+	case "messages":
+		return APIShapeAnthropicMessages, nil
+	case "gemini":
+		return APIShapeGeminiNative, nil
+	default:
+		return APIShapeUnknown, fmt.Errorf("core: 未知上游协议 %q", protocol)
+	}
+}
 
 // String 返回 provider 名（OTel gen_ai.provider.name 口径，统一 SDD 6.2）。
 func (p Provider) String() string {

@@ -22,14 +22,19 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-
-	"github.com/zhaiwenjia/FlyingGateway/internal/routing"
 )
 
 // 路由策略取值（统一 SDD 9.2：strategy ∈ {priority, round_robin}）。
 const (
 	StrategyPriority   = "priority"
 	StrategyRoundRobin = "round_robin"
+)
+
+// 上游协议取值（注册表直接声明，Lookup 一次给出，⛔ 不从 base_url 推断）。
+const (
+	ProtocolResponses = "responses"
+	ProtocolMessages  = "messages"
+	ProtocolGemini    = "gemini"
 )
 
 // Capabilities 是端点能力标记（统一 SDD 9.1：tools / stream / vision 三项）。
@@ -51,6 +56,10 @@ type Endpoint struct {
 	UpstreamModel string `json:"upstream_model"`
 	// ProviderName 是 OTel gen_ai.provider.name 取值（可观测字段与实际配置逐字一致）。
 	ProviderName string `json:"provider_name"`
+	// Protocol 是上游 API 协议（responses / messages / gemini）。
+	// 由注册表直接声明；Lookup(model) 一次给出 (provider, protocol)，
+	// ⛔ 不再从 base_url 的 host/path 推断（模型在请求发出时已确定）。
+	Protocol string `json:"protocol"`
 	// ContextWindow 是上下文长度上限（token）；越界判定与 /v1/models 输出都用它。
 	ContextWindow int `json:"context_window"`
 	// MaxOutputTokens 是输出上限（token）；越界判定用「估算输入 + max_output_tokens > context_window」。
@@ -196,9 +205,6 @@ type CredentialRateLimit struct {
 type Registry struct {
 	// Strategy 是路由策略：priority（按 Priority 选）/ round_robin（轮转）。
 	Strategy string
-	// FallbackChains 是按失败类型的降级链（统一 SDD 7.4；实现计划偏差 4）：
-	// 键 = 失败类型，值 = 有序端点名数组（不含主端点语义由 routing.SelectChain 处理）。
-	FallbackChains map[routing.FailureKind][]string
 	// Callers 是调用方登记（registry callers 单源：哈希 key + 过期 + scope + 配额合一）。
 	Callers []Caller
 	// CredentialRateLimits 是上游令牌池的契约配额登记（多 key：per_key / shared / key_limits）。
@@ -218,7 +224,6 @@ type fileWire struct {
 	Strategy             string                `json:"strategy"`
 	Endpoints            []Endpoint            `json:"endpoints"`
 	Embeddings           []EmbeddingEndpoint   `json:"embeddings"`
-	FallbackChains       map[string][]string   `json:"fallback_chains"`
 	Callers              []Caller              `json:"callers"`
 	CredentialRateLimits []CredentialRateLimit `json:"credential_rate_limits"`
 	VirtualKeys          *VirtualKeys          `json:"virtual_keys,omitempty"`
@@ -284,12 +289,11 @@ func Load(path string) (*Registry, error) {
 	}
 
 	r := &Registry{
-		Strategy:       doc.Strategy,
-		FallbackChains: make(map[routing.FailureKind][]string, len(doc.FallbackChains)),
-		endpoints:      make([]Endpoint, 0, len(doc.Endpoints)),
-		byModel:        make(map[string][]*Endpoint, len(doc.Endpoints)),
-		embeddings:     make([]EmbeddingEndpoint, 0, len(doc.Embeddings)),
-		byEmbedding:    make(map[string]*EmbeddingEndpoint, len(doc.Embeddings)),
+		Strategy:    doc.Strategy,
+		endpoints:   make([]Endpoint, 0, len(doc.Endpoints)),
+		byModel:     make(map[string][]*Endpoint, len(doc.Endpoints)),
+		embeddings:  make([]EmbeddingEndpoint, 0, len(doc.Embeddings)),
+		byEmbedding: make(map[string]*EmbeddingEndpoint, len(doc.Embeddings)),
 	}
 
 	if doc.VirtualKeys != nil {
@@ -479,24 +483,6 @@ func Load(path string) (*Registry, error) {
 		r.byModel[ep.Model] = append(r.byModel[ep.Model], ep)
 	}
 
-	for key, chain := range doc.FallbackChains {
-		kind, err := routing.ParseFailureKind(key)
-		if err != nil {
-			return nil, fmt.Errorf("registry: 配置 %s 自检失败：fallback_chains 键 %q 非法: %w", path, key, err)
-		}
-		if len(chain) == 0 {
-			return nil, fmt.Errorf("registry: 配置 %s 自检失败：fallback_chains[%s] 为空数组（无降级端点请直接省略该键）", path, key)
-		}
-		for _, name := range chain {
-			if name == "" {
-				return nil, fmt.Errorf("registry: 配置 %s 自检失败：fallback_chains[%s] 含空端点名", path, key)
-			}
-			if !seen[name] {
-				return nil, fmt.Errorf("registry: 配置 %s 自检失败：fallback_chains[%s] 引用不存在的端点 %q", path, key, name)
-			}
-		}
-		r.FallbackChains[kind] = append([]string(nil), chain...)
-	}
 	return r, nil
 }
 
@@ -508,11 +494,16 @@ func validateEndpoint(path string, ordinal int, ep Endpoint) error {
 	}{
 		{"name", ep.Name}, {"base_url", ep.BaseURL}, {"model", ep.Model},
 		{"upstream_model", ep.UpstreamModel}, {"provider_name", ep.ProviderName},
-		{"credential_ref", ep.CredentialRef},
+		{"protocol", ep.Protocol}, {"credential_ref", ep.CredentialRef},
 	} {
 		if f.value == "" {
 			return fmt.Errorf("%s：%s 缺失或为空（⛔ 不用默认值静默补齐，统一 SDD 9.2）", prefix, f.name)
 		}
+	}
+	switch ep.Protocol {
+	case ProtocolResponses, ProtocolMessages, ProtocolGemini:
+	default:
+		return fmt.Errorf("%s：%q 的 protocol = %q 非法（只允许 responses / messages / gemini）", prefix, ep.Name, ep.Protocol)
 	}
 	if ep.Capabilities == nil {
 		return fmt.Errorf("%s：capabilities 缺失（⛔ 不用默认值静默补齐，统一 SDD 9.2）", prefix)

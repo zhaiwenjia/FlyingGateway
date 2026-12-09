@@ -21,7 +21,6 @@ import (
 	"github.com/zhaiwenjia/FlyingGateway/internal/codec/messages"
 	"github.com/zhaiwenjia/FlyingGateway/internal/codec/responses"
 	"github.com/zhaiwenjia/FlyingGateway/internal/core"
-	"github.com/zhaiwenjia/FlyingGateway/internal/detect"
 	gwerrors "github.com/zhaiwenjia/FlyingGateway/internal/errors"
 	"github.com/zhaiwenjia/FlyingGateway/internal/registry"
 	"github.com/zhaiwenjia/FlyingGateway/internal/routing"
@@ -157,13 +156,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, mode inboundMode
 		return
 	}
 
-	// 5. 识别（注册表的 base_url + upstream_model；⛔ 调用方不带 base_url / 不指定 provider）。
-	res, err := detect.Detect(ep.BaseURL, ep.UpstreamModel)
+	// 5. 解析（注册表直接声明 provider / protocol；模型在请求发出时已确定）。
+	res, err := resolutionFromEndpoint(ep)
 	if err != nil {
-		s.writeDetail(w, gwerrors.New(core.ErrInvalidRequest, http.StatusBadRequest, "detect_failed", security.Redact(err.Error())))
+		s.writeDetail(w, gwerrors.New(core.ErrInvalidRequest, http.StatusBadRequest, "resolution_failed", security.Redact(err.Error())))
 		return
 	}
-	res.CredentialRef = ep.CredentialRef
 
 	// 6. 适配器（形态按 core.Resolution.Shape；未登记组合 ⇒ provider 默认形态，
 	// detect 的无 path 信号 OpenAIChat 是 OpenAI 兼容占位、非出站指令，统一 SDD 3.6）。
@@ -189,7 +187,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, mode inboundMode
 		outCap = ep.MaxOutputTokens
 	}
 	if err := routing.CheckContext(estInput, outCap, ep.ContextWindow); err != nil {
-		s.handleContextExceeded(w, r, h, req, mode, ep, &res, ad, err)
+		s.handleContextExceeded(w, ep, err)
 		return
 	}
 
@@ -203,7 +201,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, mode inboundMode
 	defer stopWatch()
 
 	// 11. 执行（恒流式：stream 参数只决定客户端侧返回形态，统一 SDD 3.7）。
-	s.runAttempts(w, r, h, req, mode, ep, &res, ad, int64(estInput+outCap), 0)
+	s.runAttempts(w, r, h, req, mode, ep, &res, ad, int64(estInput+outCap))
 }
 
 // clientRequestID 取本轮唯一标识：ctx（鉴权中间件统一生成）优先，其次客户端头，
@@ -263,6 +261,27 @@ func estimateInputTokens(req *core.Request) int {
 		return 0
 	}
 	return (n + 1) / 2
+}
+
+// resolutionFromEndpoint 把注册表端点直接解析为执行分辨率（provider / protocol 由配置声明，
+// ⛔ 不再从 base_url 的 host/path 推断）。模型在请求发出时已确定，故 confidence 恒 high。
+func resolutionFromEndpoint(ep *registry.Endpoint) (core.Resolution, error) {
+	provider, err := core.ParseProvider(ep.ProviderName)
+	if err != nil {
+		return core.Resolution{}, err
+	}
+	shape, err := core.ParseAPIShape(ep.Protocol)
+	if err != nil {
+		return core.Resolution{}, err
+	}
+	return core.Resolution{
+		Provider:      provider,
+		Shape:         shape,
+		BaseURL:       ep.BaseURL,
+		Model:         ep.UpstreamModel,
+		CredentialRef: ep.CredentialRef,
+		Confidence:    core.ConfidenceHigh,
+	}, nil
 }
 
 // adapterFor 按识别结果选适配器：先按 Resolution.Shape（base_url 带端点路径信号时权威），
@@ -572,49 +591,10 @@ func (s *Server) watchClient(r *http.Request, h *execHandle) (stop func()) {
 
 // ---- 上下文越界（统一 SDD 2.3 / 7.4）----
 
-// handleContextExceeded 处理上下文越界：走 context_window 专用降级链；
-// 无链 / 链内无可用大窗口端点 ⇒ 显式报 400 context_exceeded（⛔ 不静默截断）。
-func (s *Server) handleContextExceeded(w http.ResponseWriter, r *http.Request, h *execHandle, req *core.Request, mode inboundMode, ep *registry.Endpoint, res *core.Resolution, ad adapter.Adapter, ctxErr error) {
-	// 超限通道同样要留下「实际服务端点」证据：先记主端点，切换成功再覆盖。
-	// 否则 AC-19 只能看到 400/200，无法区分「原端点拒绝」与「备用端点接手」。
+// handleContextExceeded 处理上下文越界：显式报 400 context_exceeded（⛔ 不静默截断、⛔ 不换端点）。
+// 模型在请求发出时已确定，降级由 NGAS 负责，网关不换模型/端点。
+func (s *Server) handleContextExceeded(w http.ResponseWriter, ep *registry.Endpoint, ctxErr error) {
 	w.Header().Set("X-Gateway-Endpoint", ep.Name)
-	w.Header().Set("X-Gateway-Fallbacks", "0")
-	chain, err := routing.SelectChain(s.curReg().FallbackChains, ep.Name, routing.FailContextWindow)
-	if err != nil {
-		s.writeDetail(w, gwerrors.New(core.ErrContextExceeded, http.StatusBadRequest, "context_exceeded", security.Redact(ctxErr.Error())))
-		return
-	}
-	chain = scopeFilterChain(r, chain) // 降级不绕过 scope（R-43）
-	estInput := estimateInputTokens(req)
-	for _, name := range chain {
-		next := s.endpointByName(name)
-		if next == nil {
-			continue
-		}
-		outCap := req.MaxOutputTokens
-		if outCap <= 0 {
-			outCap = next.MaxOutputTokens
-		}
-		if err := routing.CheckContext(estInput, outCap, next.ContextWindow); err != nil {
-			continue
-		}
-		nres, derr := detect.Detect(next.BaseURL, next.UpstreamModel)
-		if derr != nil {
-			continue
-		}
-		nres.CredentialRef = next.CredentialRef
-		nad, aerr := adapterFor(nres)
-		if aerr != nil {
-			continue
-		}
-		nres.SupportsPreviousResponseID = nad.SupportsPreviousResponseID()
-		*res = nres
-		w.Header().Set("X-Gateway-Endpoint", next.Name)
-		w.Header().Set("X-Gateway-Fallbacks", "1")
-		// 降级目标作为本轮主执行（上下文专用链，独立于通用降级链）。
-		s.runAttempts(w, r, h, req, mode, next, res, nad, int64(estInput+outCap), 1)
-		return
-	}
 	s.writeDetail(w, gwerrors.New(core.ErrContextExceeded, http.StatusBadRequest, "context_exceeded", security.Redact(ctxErr.Error())))
 }
 
@@ -631,16 +611,10 @@ func (s *Server) handleContextExceeded(w http.ResponseWriter, r *http.Request, h
 // 取消 ⇒ 立即收口，⛔ 不触发任何一族（7.5，SC-5）；轮换 / 降级只在
 // 「尚未向客户端提交」时进行（流式转发后重放会向客户端发重复内容）。
 // span 按端点持有：令牌轮换合并进同一 span，降级换端点才另起（统一 SDD 6.2）。
-func (s *Server) runAttempts(w http.ResponseWriter, r *http.Request, h *execHandle, req *core.Request, mode inboundMode, ep *registry.Endpoint, res *core.Resolution, ad adapter.Adapter, est int64, initialFallbacks int) {
-	var counters routing.AttemptCounters
+func (s *Server) runAttempts(w http.ResponseWriter, r *http.Request, h *execHandle, req *core.Request, mode inboundMode, ep *registry.Endpoint, res *core.Resolution, ad adapter.Adapter, est int64) {
 	var rotations int
 	brk := s.breakerFor(ep.Name)
 	span := s.startEndpointSpan(ep, res, req, ad)
-	// 降级可观测性（2026-11-29 C6-S1/S2 联调补齐）：响应体 model 字段面向调用方、
-	// 回填的是请求别名 ⇒ 客户端无法判断「实际由哪个端点服务、有没有切换」。
-	// 这里用 additive 响应头给出唯一可判定的信号：成功/失败/流式都带；缺头 = 未知。
-	// ⛔ 不改响应体 model 语义（现有调用方契约），⛔ 不把切换次数填进错误体。
-	w.Header().Set("X-Gateway-Fallbacks", strconv.Itoa(initialFallbacks))
 	for {
 		w.Header().Set("X-Gateway-Endpoint", ep.Name)
 		if h.isCancelled() {
@@ -696,55 +670,11 @@ func (s *Server) runAttempts(w http.ResponseWriter, r *http.Request, h *execHand
 			rotations++
 			continue
 		}
-		kind := failureKind(detail.Category)
-		// 降级换端点（级间）：按失败类型分链；无链 ⇒ 显式失败（⛔ 不静默回落通用链）。
-		// ⚠️ CAC-10（2026-11-26）：**降级 = 缓存全价 miss** —— 换 source 后该端点
-		// 没见过本请求前缀（tokens.bd 硬边界 #2），且同一会话在端点间来回切会
-		// 斩断前缀缓存链 + 被 LRU 逐出。降级是可用性优先的正确行为，但选链/阈值
-		// 时要记得它的缓存成本（缓解：429 走令牌轮换优先于换端点——上一分支即是）。
-		chain, err := routing.SelectChain(s.curReg().FallbackChains, ep.Name, kind)
-		if err != nil || counters.FallbackCount >= len(chain) {
-			s.endEndpointSpan(span, h, resp, detail)
-			s.writeFinalError(w, h, detail)
-			return
-		}
-		chain = scopeFilterChain(r, chain) // 降级不绕过 scope（R-43）
-		if counters.FallbackCount >= len(chain) {
-			s.endEndpointSpan(span, h, resp, detail)
-			s.writeFinalError(w, h, detail)
-			return
-		}
-		next := s.endpointByName(chain[counters.FallbackCount])
-		if next == nil {
-			s.endEndpointSpan(span, h, resp, detail)
-			s.writeFinalError(w, h, detail)
-			return
-		}
-		// 降级目标重新识别 + 适配（端点不同 ⇒ base_url / upstream_model 可能不同）。
-		nres, derr := detect.Detect(next.BaseURL, next.UpstreamModel)
-		if derr != nil {
-			s.endEndpointSpan(span, h, resp, detail)
-			s.writeFinalError(w, h, detail)
-			return
-		}
-		nres.CredentialRef = next.CredentialRef
-		nad, aerr := adapterFor(nres)
-		if aerr != nil {
-			s.endEndpointSpan(span, h, resp, detail)
-			s.writeFinalError(w, h, detail)
-			return
-		}
-		nres.SupportsPreviousResponseID = nad.SupportsPreviousResponseID()
-		counters.RecordFallback()
-		w.Header().Set("X-Gateway-Fallbacks", strconv.Itoa(initialFallbacks+counters.FallbackCount))
-		w.Header().Set("X-Gateway-Endpoint", next.Name)
-		s.endEndpointSpan(span, h, resp, detail) // 旧端点 span 收口
-		ep = next
-		*res = nres
-		ad = nad
-		rotations = 0 // 新端点的令牌池独立轮换
-		brk = s.breakerFor(ep.Name)
-		span = s.startEndpointSpan(ep, res, req, ad)
+		// ⛔ 不换端点、不换模型：模型在请求发出时已确定，失败原样返回（HTTP 状态码 +
+		// Retry-After 头），由 NGAS 决定退避或换模型。
+		s.endEndpointSpan(span, h, resp, detail)
+		s.writeFinalError(w, h, detail)
+		return
 	}
 }
 
@@ -788,17 +718,6 @@ func (s *Server) poolHasUncool(credentialRef string) bool {
 	return p.HasAvailable(time.Now())
 }
 
-// endpointByName 按端点名查注册表（降级链引用的是端点名，非模型别名）。
-func (s *Server) endpointByName(name string) *registry.Endpoint {
-	for _, ep := range s.curReg().List() {
-		if ep.Name == name {
-			e := ep
-			return &e
-		}
-	}
-	return nil
-}
-
 // limitGroupFor 取端点所属的配额共享组（limits_group 缺省 = 端点名自成组）；
 // 无任何配额登记的组不建组 ⇒ nil（不限流）。
 func (s *Server) limitGroupFor(ep *registry.Endpoint) *limitGroup {
@@ -807,26 +726,6 @@ func (s *Server) limitGroupFor(ep *registry.Endpoint) *limitGroup {
 		key = ep.Name
 	}
 	return s.limitGroups[key]
-}
-
-// failureKind 把错误分类映射到降级链失败类型（统一 SDD 7.4 七类）。
-func failureKind(cat core.ErrorCategory) routing.FailureKind {
-	switch cat {
-	case core.ErrContextExceeded:
-		return routing.FailContextWindow
-	case core.ErrContentPolicy:
-		return routing.FailContentPolicy
-	case core.ErrBudgetExceeded:
-		return routing.FailBudget
-	case core.ErrRateLimit:
-		return routing.FailRateLimit
-	case core.ErrTimeout:
-		return routing.FailTimeout
-	case core.ErrUpstreamError:
-		return routing.FailUpstreamError
-	default:
-		return routing.FailGeneral
-	}
 }
 
 // runEndpoint 执行一次上游调用（⛔ 不自建 span —— span 由 runAttempts 按端点持有，

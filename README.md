@@ -4,7 +4,7 @@
 
 # FlyingGateway
 
-**智能体 LLM 网关** —— 多供应商端点注册、路由与降级、统一计量与治理。
+**智能体 LLM 网关** —— 多供应商端点注册、路由、统一计量与治理。
 
 </div>
 
@@ -22,11 +22,11 @@
   MiniMax、MiMo（xiaomi）、Grok（xai）、Ollama；出站优先 OpenAI SDK Response API
   （Responses 形，Claude 走 Anthropic Messages、Gemini 走原生 SDK），
   usage 逐家归一到统一口径，费用按费率表计量。
-- **路由与降级** —— `priority`（显式有序降级链）/ `round_robin` 两种策略；
-  路由决策可复现（同输入 + 同注册表 + 同配置 ⇒ 同一决策），降级目标不可用时显式报错、
-  不静默换端点。
-- **治理语义** —— 错误九分类与可重试性、降级分账（⛔ 网关不重试，模型调用重试由 harness 系统控制）、
-  端点熔断三态（连续失败熔断冷却、半开探测、熔断期间跳过转降级链）、token 级限流与预算、
+- **路由与熔断** —— `priority`（按 Priority 选端点）/ `round_robin` 两种策略；
+  路由决策可复现（同输入 + 同注册表 + 同配置 ⇒ 同一决策）。模型在请求发出时已确定，
+  FG 不在请求内换模型/端点；失败原样返回，退避/换模型由 NGAS 负责。
+- **治理语义** —— 错误九分类与可重试性（⛔ 网关不重试）、端点熔断三态
+  （连续失败熔断冷却、半开探测、熔断期间直接报错）、token 级限流与预算、
   超时 / 取消 / 上游错误三分、流式逐帧转发与断连检测、显式取消（`/v1/cancel`）。
 - **安全** —— 凭据只从环境变量读（注册表只存来源引用）、日志与轨迹统一脱敏
   （`[REDACTED:<类型>]`）、出网目标校验（默认禁内网，环回需显式放行）、
@@ -49,10 +49,9 @@
 ├ 治理层（policy）─────────────────────────────────────┤
 │ 配额与过载裁决：调用方桶 / 契约桶 / 并发位 / 过载闸     │
 │ → 超限 429 + Retry-After（⛔ 网关不重试，调用方控制）  │
-├ 路由层（registry / routing / breaker）────────────────┤
-│ 注册表选端点（priority 降级链 / round_robin）          │
-│ 熔断三态（连续失败冷却 → 半开探测 → 期间跳过转降级链） │
-│ 七类失败类型 fallback_chains 分链降级                  │
+├ 路由层（registry / breaker）──────────────────────────┤
+│ 注册表选端点（priority / round_robin）                 │
+│ 熔断三态（连续失败冷却 → 半开探测 → 期间直接报错）     │
 ├ 适配层（adapter / stream）───────────────────────────┤
 │ 11 家供应商出站（Responses 形优先；Claude / Gemini 原生）│
 │ 多 key 令牌池选键（per_key / shared / key_limits）     │
@@ -69,7 +68,7 @@
 2. **调用方鉴权** —— `callers` 非空时校验 key（401，三态同形防枚举）与 scope（模型集 / 端点集 / 预算，403 `scope_exceeded`），判定写审计。
 3. **入站校验** —— 模型别名查注册表（404 `model_not_found`）、估算输入 + 输出上限对上下文窗口（400 `context_exceeded`）、护栏（403）、请求体 32 MB（413）。
 4. **配额裁决** —— 按登记的契约桶（`tpm` / `rpm` / `burst_s`）、调用方桶、在途并发位与过载闸逐道判定；超限 429 + `Retry-After`；发起前按 `max_tokens` 预估扣减、收口按实际用量结算。
-5. **路由与熔断** —— `strategy` 选端点；熔断命中时跳过冷却端点转降级链；七类失败类型各走自己的 fallback 链，降级目标不可用显式报错。
+5. **路由与熔断** —— `strategy` 选端点；熔断命中时直接返回 502 `endpoint_cooling`（⛔ 不换端点/模型，降级由 NGAS 负责）。
 6. **出站适配** —— 按 `provider_name` 选适配器出站（同族协议零翻译）、多 key 池先探后扣选键、流式 SSE 逐帧回传。
 7. **计量结算** —— usage 逐家归一（缓存相分列），费率表计费；预估扣减收口退还差额。
 8. **收口观测** —— 错误九分类归一返回、断连检测收口、取消注册表兑现，日志与指标异步批量落出。
@@ -88,10 +87,9 @@
 |---|---|---|
 | 三入口统一管线 | Chat / Responses / Anthropic Messages 同一转发管线，同族协议零翻译 | 6.1 |
 | 11 家供应商适配 | 出站优先 Responses 形，Claude 走 Anthropic Messages、Gemini 走原生 SDK；usage 逐家归一 | 6.4 |
-| 路由与降级 | `priority` 有序降级链（同输入同决策）；`round_robin` **按调用顺序轮转**（计数器驱动，跨请求不可复现）；降级不可用显式报错 | 6.4 |
-| 熔断三态 | 连续可归因失败阈值 → 冷却 → 半开探测；期间跳过转降级链 | 6.4 |
+| 路由 | `priority`（同输入同决策）/ `round_robin`（按调用顺序轮转，跨请求不可复现）；模型在请求发出时已确定，FG 不换模型/端点 | 6.4 |
+| 熔断三态 | 连续可归因失败阈值 → 冷却 → 半开探测；期间直接返回 502 `endpoint_cooling` | 6.4 |
 | 熔断状态边界 | **仅进程内**（不跨实例、不走 Redis）：多实例部署时各实例独立计数；需要全局熔断请在外层（如 LB / 调用方）做，⛔ 不要指望 FG 内部共享（R23 显式声明） | — |
-| 失败类型 fallback | 七类失败类型（`general` / `context_window` / `content_policy` / `budget` / `rate_limit` / `timeout` / `upstream_error`）各配降级链 | 6.4 |
 | 多层限流 | 契约桶（端点 / 调用方 `tpm·rpm·burst_s`）+ 并发位 + 过载闸；未登记不限流、无默认值 | 6.4、6.5 |
 | 多 key 令牌池 | 同供应商多 key 三层配额（`per_key` / `shared` / `key_limits`），N key = N 份容量 | 6.4 |
 | 预算与护栏 | 调用方 token 预算（触顶 403 / 429）、正则 + Webhook 护栏 | 6.5、七 |
@@ -128,8 +126,7 @@ FlyingGateway/                  ← 仓库根
 │   ├── stream/                 流式转发、SSE 扫描与帧编码
 │   ├── adapter/                11 家供应商适配器（出站协议转换、usage 归一）
 │   ├── registry/               端点注册表（路由的唯一真源）
-│   ├── routing/                路由与降级链
-│   ├── detect/                 供应商识别（按 base_url / 响应特征判定 adapter）
+│   ├── routing/                上下文越界判定
 │   ├── policy/                 限流与预算（令牌桶、token 预算）
 │   ├── security/               出网校验、凭据脱敏
 │   ├── share/                  共享计数存储（内存 / Redis 双实现：限流、预算、冷却）
@@ -457,7 +454,6 @@ usage）→ `message_stop`。
 | 400 | `invalid_request` | 请求体解析失败 / 字段非法 |
 | 400 | `context_exceeded` | 估算输入 + 输出上限超出 `context_window` |
 | 400 | `unsupported_capability` | 请求能力超出端点能力（如不支持的 `previous_response_id`） |
-| 400 | `detect_failed` | 端点供应商识别失败（`base_url` / `upstream_model` 推断不出供应商） |
 | 400 | `ingress_protocol_mismatch` | 入口协议与模型族错配（Claude 模型须走 `/v1/messages`，其它供应商须走 OpenAI 形入口） |
 | 400 | `invalid_content_part` / `invalid_tool_arguments` / `invalid_tool_schema` | 请求内容或工具定义不合法 |
 | 401 | `unauthorized` | 调用方 API key 缺失 / 无效 / 过期（注册表 `callers` 非空时；三态同形防枚举，归因见审计） |
@@ -477,7 +473,7 @@ usage）→ `message_stop`。
 | 500 | `credential_unresolved` | `credential_ref` 环境变量解析失败 |
 | 500 | `auth_scheme_missing` | 适配器未声明鉴权头 |
 | 502 | `upstream_error` | 上游 5xx / 错误体 / 响应解析失败（对内诊断子码：`response_parse_failed`、`encode_failed`、`stream_encode_failed`、`stream_finish_failed`、`request_build_failed`、`request_marshal_failed` 等） |
-| 502 | `endpoint_cooling` | 端点熔断冷却中被跳过（降级链上无可用端点时的最终报错；状态见 `/admin/health`） |
+| 502 | `endpoint_cooling` | 端点熔断冷却中（状态见 `/admin/health`） |
 | 504 | `timeout` | 单次上游调用超时（端点 `timeout_s` 预算） |
 
 **可重试性**：网关 ⛔ 不做模型调用重试 —— 重试由 harness / 调用方系统控制，失败原样返回
@@ -508,12 +504,13 @@ usage）→ `message_stop`。
 | `limits_group`      | 可选，配额共享组名：同组端点共享一份 `rate_limit` / `concurrency_limit` 计数（同供应商多模型 / 多 key / 多部署共享配额池的语义）；空 = 自成一组，同组声明必须逐字一致 |
 | `breaker`           | 可选，端点熔断三态配置 `{failure_threshold, cooldown_s, probe}`（连续可归因失败阈值 / 冷却秒数 / 半开同时放行探测数）；缺省 = `5 / 30 / 1` |
 
-- **路由语义**：`priority` = 显式有序降级链（主端点失败沿链回退，降级目标须可用，
-  不可用显式报错）；`round_robin` = 轮转（计数器驱动，**跨请求不可复现**：第 N 次请求落到哪家取决于此前调用次数）。`priority` 的决策可复现，顺序不依赖遍历偶然性。
+- **路由语义**：`priority` = 按 Priority 选端点（同输入同决策）；`round_robin` = 轮转
+  （计数器驱动，**跨请求不可复现**：第 N 次请求落到哪家取决于此前调用次数）。
+  模型在请求发出时已确定，FG 不在请求内换模型/端点。
 - **配额与过载（锚点分离）**：限流锚定套餐契约（端点 `rate_limit` / 调用方 `callers.rate_limit`
   按登记走，未登记 ⇒ 不限流），过载保护锚定实测容量（`--max-in-flight`）；
-  两道闸并联判定，超限一律 `429` + `Retry-After`。多供应商混合流量下，每次上游尝试
-  占它命中端点（或其共享组）的并发位与配额 —— 降级换供应商即换计数主体。
+  两道闸并联判定，超限一律 `429` + `Retry-After`。每次上游尝试占它命中端点
+  （或其共享组）的并发位与配额。
 - **上游多 key（`credential_rate_limits`）**：同一供应商多个 key（`credential_ref` 环境变量值
   逗号/换行分隔）可按三层登记套餐配额 —— `per_key` 每 key 一份桶（N key = N 份容量）、
   `shared` 全池共享（org/项目级配额池）、`key_limits` 逐 key 覆盖（不同订阅档混池）；
@@ -543,7 +540,7 @@ usage）→ `message_stop`。
   ⛔ 管理面不绑公网。
 - **配置热加载**：`SIGHUP` 或 `POST /admin/reload` 重读注册表/费率表，先校验后原子替换、
   失败保留旧表。可热更：费率表、端点 `base_url`/`upstream_model`/`timeout_s`/
-  `priority`/`context_window`/`max_output_tokens`/`capabilities`/`fallback_chains`；
+  `priority`/`context_window`/`max_output_tokens`/`capabilities`/`protocol`；
   **需重启**（显式拒绝并列出）：端点增删、`rate_limit`/`concurrency_limit`/`limits_group`/
   `breaker`/`credential_rate_limits`/`callers`（运行时组件绑定，热换会洗掉
   桶余额/冷却/熔断状态）。
@@ -580,7 +577,7 @@ usage）→ `message_stop`。
 | `name` | 调用方标识（审计 / 预算 / 限流按它归并；全局唯一） |
 | `keys[]` | 密钥登记 1–2 把：`key_hash` = key 的 **SHA-256 小写 hex**（⛔ 明文不入配置，非此形状启动报错）；`expires_at` = 过期时刻（RFC3339，必填、必须未来，⛔ 永不过期） |
 | `scope.models` | 允许的模型集（显式非空，须引用已登记模型；⛔ 不设默认全集） |
-| `scope.endpoints` | 允许的端点集（显式非空；降级链同样受此约束，⛔ 降级不绕过 scope） |
+| `scope.endpoints` | 允许的端点集（显式非空） |
 | `scope.token_budget` | token 预算上限（0 = 不限）；触顶 ⇒ 403 `scope_exceeded` |
 | `rate_limit` | 可选，契约配额 `{tpm, rpm, burst_s}`；**未登记 ⇒ 不限流**，⛔ 不套默认值 |
 

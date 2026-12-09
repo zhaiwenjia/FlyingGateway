@@ -377,27 +377,22 @@ func TestContextExceeded400(t *testing.T) {
 	}
 }
 
-// TestContextWindowFallbackChain 断言上下文越界走 context_window 专用降级链（2.3 / 7.4）：
-// 同名模型组里主端点窗口不足 ⇒ 降级到链内大窗口端点（⛔ 不静默截断、⛔ 不报错了事）。
-func TestContextWindowFallbackChain(t *testing.T) {
+// TestContextWindowNoFallback 断言上下文越界直接 400 context_exceeded：
+// 模型在请求发出时已确定，FG 不换端点/模型，降级由 NGAS 负责。
+func TestContextWindowNoFallback(t *testing.T) {
 	e := newEnv(t, func(base string) []epSpec {
 		primary := primaryEP(base)
 		primary.ctxWindow = 100
-		large := primaryEP(base)
-		large.name = "large" // 同名模型组（model 同为 gpt-4o-mini），窗口更大
-		large.ctxWindow = 128000
-		large.priority = 1
-		return []epSpec{primary, large}
-	}, map[string][]string{"context_window": {"large"}}, nil)
-	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
+		return []epSpec{primary}
+	}, nil, nil)
 
 	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"` + strings.Repeat("x", 400) + `"}],"max_tokens":200}`
 	resp := e.postJSON("/v1/chat/completions", body, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("状态 = %d，期望 200（走 context_window 专用链的大窗口端点）", resp.StatusCode)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("状态 = %d，期望 400（context_exceeded）", resp.StatusCode)
 	}
-	if n, _, _, _ := e.up.stats(); n != 1 {
-		t.Errorf("上游调用数 = %d，期望 1（链内大窗口端点命中即发）", n)
+	if n, _, _, _ := e.up.stats(); n != 0 {
+		t.Errorf("上游调用数 = %d，期望 0（越界不发上游）", n)
 	}
 }
 
@@ -422,8 +417,9 @@ func TestUpstreamErrorNoRetry(t *testing.T) {
 	}
 }
 
-// TestDegradeToChainEndpoint 断言降级换端点（7.4）：按失败类型分链、⛔ 不合成兜底循环。
-func TestDegradeToChainEndpoint(t *testing.T) {
+// TestNoFallbackToChainEndpoint 断言主端点 500 后不换端点：
+// 模型在请求发出时已确定，FG 只透传错误，由 NGAS 决定退避/换模型。
+func TestNoFallbackToChainEndpoint(t *testing.T) {
 	up2 := newFakeUpstream(t)
 	t.Cleanup(up2.close)
 	up2.setEvents(loadSSE(t, "openai_responses_stream.sse"))
@@ -434,19 +430,19 @@ func TestDegradeToChainEndpoint(t *testing.T) {
 		backup.name = "backup"
 		backup.priority = 1
 		return []epSpec{primary, backup}
-	}, map[string][]string{"upstream_error": {"backup"}}, nil)
+	}, nil, nil)
 	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
 	e.up.setFailFirstN(99) // 主端点恒 500
 
 	resp := e.postJSON("/v1/chat/completions", chatHelloBody, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("状态 = %d，期望 200（降级到 backup）", resp.StatusCode)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("状态 = %d，期望 500（上游状态码透传、⛔ 不换端点）", resp.StatusCode)
 	}
 	if n, _, _, _ := e.up.stats(); n != 1 {
-		t.Errorf("主端点上游调用数 = %d，期望 1（gateway ⛔ 不重试）", n)
+		t.Errorf("主端点上游调用数 = %d，期望 1", n)
 	}
-	if n, _, _, _ := up2.stats(); n != 1 {
-		t.Errorf("backup 上游调用数 = %d，期望 1", n)
+	if n, _, _, _ := up2.stats(); n != 0 {
+		t.Errorf("backup 上游调用数 = %d，期望 0（⛔ 不换端点）", n)
 	}
 }
 
@@ -843,11 +839,10 @@ func TestIngressProtocolMismatch(t *testing.T) {
 	readBody(t, resp4)
 }
 
-// TestBreakerTripsAndSkipsToFallback 钉住「熔断期间跳过该端点转降级链」（统一 SDD 7.3）：
+// TestBreakerTripsAndReturnsError 钉住「熔断期间不再打主上游、直接返回 502」（统一 SDD 7.3）：
 // 主端点连续失败达阈值（threshold=1）⇒ 熔断打开；后续请求⛔ 不再打主上游（调用数冻结）、
-// 直接走降级链到 backup；两请求客户端均 200。
-// 错误实现对照：熔断后仍打主上游 ⇒ 第 2 次断言主计数红；跳过后不降级 ⇒ 第 2 请求非 200。
-func TestBreakerTripsAndSkipsToFallback(t *testing.T) {
+// 返回 502 endpoint_cooling；FG 不换端点/模型，降级由 NGAS 负责。
+func TestBreakerTripsAndReturnsError(t *testing.T) {
 	t.Setenv("TEST_KEY_MIMO", "sk-gw-mimo-0003")
 	const okChunk = "" +
 		"data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"好\"},\"finish_reason\":null}]}\n\n" +
@@ -878,10 +873,7 @@ func TestBreakerTripsAndSkipsToFallback(t *testing.T) {
 			provider: "xiaomi", credRef: "TEST_KEY_MIMO",
 			ctxWindow: 128000, maxOut: 1024, priority: 1, timeoutS: 5,
 		},
-	}, map[string][]string{
-		"general":        {"backup"},
-		"upstream_error": {"backup"},
-	})
+	}, nil)
 	srv, err := New(Options{
 		Registry:            reg,
 		Tracer:              telemetry.NewTracer(&telemetry.InMemoryExporter{}),
@@ -905,28 +897,28 @@ func TestBreakerTripsAndSkipsToFallback(t *testing.T) {
 		return resp
 	}
 
-	// 请求 1：主 500（阈值 1 ⇒ 熔断开）⇒ 降级 backup 200。
+	// 请求 1：主 500（阈值 1 ⇒ 熔断开）⇒ 客户端收到 500（上游状态码透传、⛔ 不换端点）。
 	resp1 := post()
-	if resp1.StatusCode != 200 {
+	if resp1.StatusCode != 500 {
 		body, _ := io.ReadAll(resp1.Body)
-		t.Fatalf("请求 1 = %d，期望 200（降级成功）：%s", resp1.StatusCode, body[:200])
+		t.Fatalf("请求 1 = %d，期望 500（上游状态码透传、⛔ 不换端点）：%s", resp1.StatusCode, string(body))
 	}
 	resp1.Body.Close()
 	if got := atomic.LoadInt32(&primaryCalls); got != 1 {
 		t.Fatalf("请求 1 后主上游调用 = %d，期望 1", got)
 	}
-	// 请求 2：主已熔断 ⇒ ⛔ 不打主上游、直接降级 backup。
+	// 请求 2：主已熔断 ⇒ ⛔ 不打主上游，返回 502 endpoint_cooling。
 	resp2 := post()
-	if resp2.StatusCode != 200 {
+	if resp2.StatusCode != 502 {
 		body, _ := io.ReadAll(resp2.Body)
-		t.Fatalf("请求 2 = %d，期望 200（熔断跳过后降级成功）：%s", resp2.StatusCode, body[:200])
+		t.Fatalf("请求 2 = %d，期望 502（熔断冷却）：%s", resp2.StatusCode, string(body))
 	}
 	resp2.Body.Close()
 	if got := atomic.LoadInt32(&primaryCalls); got != 1 {
 		t.Fatalf("请求 2 后主上游调用 = %d，期望 1（熔断后冻结，⛔ 不再打）", got)
 	}
-	if got := atomic.LoadInt32(&backupCalls); got != 2 {
-		t.Fatalf("backup 调用 = %d，期望 2", got)
+	if got := atomic.LoadInt32(&backupCalls); got != 0 {
+		t.Fatalf("backup 调用 = %d，期望 0（⛔ 不换端点）", got)
 	}
 	if st := srv.breakerFor("primary").State(); st != "open" {
 		t.Fatalf("primary 熔断状态 = %s，期望 open", st)

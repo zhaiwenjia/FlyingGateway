@@ -300,6 +300,7 @@ func (e epSpec) toWire() map[string]any {
 		"model":             e.model,
 		"upstream_model":    e.upstreamModel,
 		"provider_name":     e.provider,
+		"protocol":          "responses",
 		"context_window":    e.ctxWindow,
 		"max_output_tokens": e.maxOut,
 		"capabilities": map[string]any{
@@ -337,16 +338,13 @@ func primaryEP(base string) epSpec {
 
 // writeRegistry 写注册表配置并加载（strategy=priority；chains 可空；extraTop 可注入
 // 顶层附加节，如 callers）。
-func writeRegistry(t *testing.T, eps []epSpec, chains map[string][]string, extraTop ...map[string]any) *registry.Registry {
+func writeRegistry(t *testing.T, eps []epSpec, _ map[string][]string, extraTop ...map[string]any) *registry.Registry {
 	t.Helper()
 	epsWire := make([]map[string]any, 0, len(eps))
 	for _, e := range eps {
 		epsWire = append(epsWire, e.toWire())
 	}
 	cfg := map[string]any{"strategy": "priority", "endpoints": epsWire}
-	if chains != nil {
-		cfg["fallback_chains"] = chains
-	}
 	for _, x := range extraTop {
 		for k, v := range x {
 			cfg[k] = v

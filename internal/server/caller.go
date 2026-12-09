@@ -274,32 +274,6 @@ func (e *callerEntry) scopeCheck(model, endpoint string, est int64) string {
 	return ""
 }
 
-// allowsEndpoint 判端点是否在允许集（降级链过滤用；⛔ 降级不得绕过 scope）。
-func (e *callerEntry) allowsEndpoint(name string) bool {
-	// 空 endpoints = 未限制（虚拟 caller 占位），否则降级链会被过滤成空。
-	if len(e.scope.Endpoints) == 0 {
-		return true
-	}
-	return slices.Contains(e.scope.Endpoints, name)
-}
-
-// scopeFilterChain 按调用方 scope 过滤降级链候选（⛔ 降级不得绕过 scope：端点不在
-// 允许集的不作为降级目标 —— 否则「主端点限死、降级链全开」等于 scope 形同虚设；
-// 开放模式不过滤）。
-func scopeFilterChain(r *http.Request, chain []string) []string {
-	ce := callerEntryOf(r)
-	if ce == nil {
-		return chain
-	}
-	out := make([]string, 0, len(chain))
-	for _, name := range chain {
-		if ce.allowsEndpoint(name) {
-			out = append(out, name)
-		}
-	}
-	return out
-}
-
 // recordUsage 记实际消耗（scope token 预算累计；无预算 / 未登记 ⇒ 无操作）。
 func (c *callerAuth) recordUsage(caller string, tokens int64) {
 	for _, e := range c.entries {
