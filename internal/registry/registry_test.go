@@ -344,9 +344,15 @@ func TestLoadExampleConfig(t *testing.T) {
 	}
 }
 
-// TestLoadGatewayConfig 断言 config/gateway.json（2026-12-08：11 端点）能被 Load 成功加载，
+// TestLoadGatewayConfig 断言 config/gateway.json（2026-12-09：10 端点）能被 Load 成功加载，
 // 且对外展示名（name / model）与内部代号（upstream_model）分离：
 // 对外名是「供应商/模型」展示名，upstream_model 是出站用的官方模型 ID。
+//
+// ⚠️ 2026-12-09（老宅：「kimi 的并发数太低了，从网关里移除 kimi」）：
+// Moonshot/Kimi-K3.1-Pro 已从正式注册表删除 ⇒ 端点数 11 → 10。
+// 反向锁：下面显式断言它**查不到** —— 将来若有人把 kimi 加回来，
+// 这条会直接红，而不是悄悄恢复一个「并发 3 RPM、跑不动工具链」的端点。
+//
 // 手动复核：export PATH="/opt/homebrew/bin:$PATH" && go test ./internal/registry/ -run TestLoadGatewayConfig -v
 func TestLoadGatewayConfig(t *testing.T) {
 	r, err := Load(filepath.Join("..", "..", "config", "gateway.json"))
@@ -354,8 +360,11 @@ func TestLoadGatewayConfig(t *testing.T) {
 		t.Fatalf("正式配置加载失败: %v", err)
 	}
 	list := r.List()
-	if len(list) != 11 {
-		t.Fatalf("正式配置端点数 = %d, want 11", len(list))
+	if len(list) != 10 {
+		t.Fatalf("正式配置端点数 = %d, want 10（2026-12-09 移除 kimi 后）", len(list))
+	}
+	if _, err := r.Lookup("Moonshot/Kimi-K3.1-Pro"); err == nil {
+		t.Fatal("Moonshot/Kimi-K3.1-Pro 已按用户要求下线（并发/限流过低），不应再出现在正式配置里")
 	}
 	for _, ep := range list {
 		if ep.Name != ep.Model {
