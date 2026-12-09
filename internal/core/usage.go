@@ -65,3 +65,46 @@ func (u *Usage) NormalizedTokens() int64 {
 	}
 	return u.InputTokens + u.OutputTokens
 }
+
+// MergeUsage 合并两次用量快照（流式逐帧累加用；返回新对象，不改入参）。
+//
+// 语义：每个计数字段取**较大值**。为什么不是相加：
+//   - Anthropic Messages 把输入放在 message_start、输出放在 message_delta
+//     （两帧描述的是同一请求的不同维度，不是增量）；
+//   - Responses 只在终态帧给全量；
+//   - Gemini 的 usageMetadata 是累计值。
+//
+// 三者都满足「后到的帧不会比先到的少」，取 max 恰好拼出完整用量；
+// 若未来出现真正的增量协议，需要按协议改成逐帧累加 —— ⛔ 不要在这里默认相加。
+func MergeUsage(a, b *Usage) *Usage {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	out := *a
+	out.InputTokens = maxInt64(a.InputTokens, b.InputTokens)
+	out.CacheReadTokens = maxInt64(a.CacheReadTokens, b.CacheReadTokens)
+	out.OutputTokens = maxInt64(a.OutputTokens, b.OutputTokens)
+	out.CacheWriteTokens = maxInt64(a.CacheWriteTokens, b.CacheWriteTokens)
+	out.InputTokensUncached = maxInt64(a.InputTokensUncached, b.InputTokensUncached)
+	out.ReasoningTokens = maxInt64(a.ReasoningTokens, b.ReasoningTokens)
+	out.TotalTokens = maxInt64(a.TotalTokens, b.TotalTokens)
+	out.ToolUsePromptTokens = maxInt64(a.ToolUsePromptTokens, b.ToolUsePromptTokens)
+	out.Estimated = a.Estimated || b.Estimated
+	if b.CacheReadMode != "" {
+		out.CacheReadMode = b.CacheReadMode
+	}
+	if len(b.Raw) > 0 {
+		out.Raw = b.Raw
+	}
+	return &out
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -299,7 +300,7 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 	w.Header().Set("X-Gateway-Endpoint", ep.Name)
 
 	if method == geminiMethodStream || strings.Contains(r.URL.RawQuery, "alt=sse") {
-		s.copyGeminiStream(w, h, resp)
+		s.copyGeminiStream(w, h, resp, ep, startTime)
 		u := h.finalUsage()
 		d := (*core.ErrorDetail)(nil)
 		if h.isCancelled() {
@@ -326,11 +327,16 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 	}
 	u := geminiUsageOf(b)
 	h.setFinalUsage(u)
-	// 费用只走 X-Gateway-Cost-CNY + 计费日志，不往响应体注入：Gemini 原生形状里 usage 叫
-	// usageMetadata，硬塞顶层 usage 会破坏「原样转发」。
+	// 费用：头（兼容）+ 响应体 usageMetadata.cost_yuan（与流式同一契约）。
+	// Gemini 的用量对象叫 usageMetadata，所以写在它里面而不是顶层 usage；
+	// 注入改变 body 长度 ⇒ Content-Length 必须重设。
 	if c, ok := s.nativeCost(h, ep, startTime); ok {
-		w.Header().Set("X-Gateway-Cost-CNY", formatCostYuan(c.CostMicros))
+		w.Header().Set("X-Gateway-Cost-CNY", formatCostYuan(c.CostYuan6))
 		w.Header().Set("X-Gateway-Cost-Source", string(c.Source))
+		if injected, ok2 := setJSONStringAt(b, []string{"usageMetadata", "cost_yuan"}, c.CostYuan6.String()); ok2 {
+			b = injected
+			w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 	h.markWritten()
@@ -338,9 +344,10 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 	s.finishNative(span, h, ep, model, caller, u, "ok", nil, startTime)
 }
 
-// copyGeminiStream 流式：边读边写（每行一次 flush），并顺带抽最后一帧的 usageMetadata。
-// 逐字转发 —— 不重编码 SSE、不改 data 内容；只旁路解析 usage 用于计费。
-func (s *Server) copyGeminiStream(w http.ResponseWriter, h *execHandle, resp *http.Response) {
+// copyGeminiStream 流式：边读边写（每行一次 flush），并顺带抽 usageMetadata。
+// 除 usageMetadata 上多一个 cost_yuan 字段外逐字转发（见 cost_inject.go 的取舍说明）。
+func (s *Server) copyGeminiStream(w http.ResponseWriter, h *execHandle, resp *http.Response,
+	ep *registry.Endpoint, start time.Time) {
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "text/event-stream")
 	}
@@ -356,7 +363,18 @@ func (s *Server) copyGeminiStream(w http.ResponseWriter, h *execHandle, resp *ht
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
 			if u := geminiUsageFromSSELine(line); u != nil {
-				lastUsage = u
+				// 费用注入：usageMetadata 是累计值，逐帧写「当前累计量算出的费用」，
+				// 最后一帧即终值（与同一次调用的非流式响应逐字相同）。
+				lastUsage = core.MergeUsage(lastUsage, u)
+				if c, ok := s.costOfUsage(lastUsage, ep, start); ok {
+					if injected, ok2 := setJSONStringAt(
+						sseDataPayload(line),
+						[]string{"usageMetadata", "cost_yuan"},
+						c.CostYuan6.String(),
+					); ok2 {
+						line = rewriteSSEData(line, injected)
+					}
+				}
 			}
 			if _, werr := w.Write(line); werr != nil {
 				h.trigger(reasonClientDisconnect, false)
