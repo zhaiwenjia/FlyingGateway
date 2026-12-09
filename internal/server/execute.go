@@ -428,7 +428,7 @@ func installAuthTransport() {
 // 全部令牌受限时取等待时间最短的令牌：等待 ≤ maxWait ⇒ 等满重选；超上限 ⇒
 // 显式 429（code=token_pool_exhausted，⛔ 不盲发、⛔ 不改投其他端点），
 // 此时返回的 hint 即最短等待（供 Retry-After 头）。
-func buildUpstreamAuth(pools *poolManager, ad adapter.Adapter, credentialRef string, est int64, maxWait time.Duration) (*upstreamAuth, time.Duration, *core.ErrorDetail) {
+func buildUpstreamAuth(pools *poolManager, scheme adapter.AuthScheme, credentialRef string, est int64, maxWait time.Duration) (*upstreamAuth, time.Duration, *core.ErrorDetail) {
 	pool, err := pools.PoolFor(credentialRef)
 	if err != nil {
 		return nil, 0, gwerrors.New(core.ErrAuth, http.StatusInternalServerError, "credential_unresolved", security.Redact(err.Error()))
@@ -452,10 +452,9 @@ func buildUpstreamAuth(pools *poolManager, ad adapter.Adapter, credentialRef str
 			return nil, pick.Wait, detail
 		}
 	}
-	scheme := ad.AuthScheme()
 	if scheme.HeaderName == "" {
 		return nil, 0, gwerrors.New(core.ErrAuth, http.StatusInternalServerError, "auth_scheme_missing",
-			fmt.Sprintf("适配器 %s 未声明鉴权头名", ad.Provider()))
+			"未声明鉴权头名（凭证无处注入）")
 	}
 	hs := make(map[string]string, 1+len(scheme.ExtraHeaders))
 	hs[scheme.HeaderName] = scheme.Prefix + pick.Token
@@ -801,7 +800,7 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 
 	// 自有令牌选择 + 凭据注入（8.4 三种形态按 provider 分派；⛔ 不透传调用方凭据 ——
 	// 调用方 API key 与自有令牌解耦，上游头永远是池内令牌）。
-	payload, waitHint, authDetail := buildUpstreamAuth(s.pools, ad, res.CredentialRef, est, s.maxTokenWait)
+	payload, waitHint, authDetail := buildUpstreamAuth(s.pools, ad.AuthScheme(), res.CredentialRef, est, s.maxTokenWait)
 	if authDetail == nil && payload != nil {
 		// ⭐ R16：上游 429 的 Retry-After 回写下游（writeFinalError 读 hint）。
 		payload.onRetryAfterDownstream = func(d time.Duration) { h.setRetryAfterHint(d) }

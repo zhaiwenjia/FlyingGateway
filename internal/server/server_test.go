@@ -283,13 +283,24 @@ func (f *fakeUpstream) close() { f.srv.Close() }
 // epSpec 是注册表端点项的构造参数（字段名与 registry.Endpoint 的 JSON tag 逐字一致）。
 type epSpec struct {
 	name, base, model, upstreamModel, provider, credRef string
-	ctxWindow, maxOut, priority                         int
-	timeoutS                                            float64
+	// protocol 是上游 API 协议（responses / messages / gemini）；空 ⇒ responses
+	//（既有用例绝大多数走 OpenAI 形，默认值让它们逐字不变）。
+	protocol                    string
+	ctxWindow, maxOut, priority int
+	timeoutS                    float64
 	// 以下为可选配额声明（rate_limit / concurrency_limit / limits_group）。
 	rateLimit        map[string]any
 	concurrencyLimit int64
 	limitsGroup      string
 	breaker          map[string]any
+}
+
+// protocolOrDefault 让未声明 protocol 的用例落到 responses（既有用例逐字不变）。
+func protocolOrDefault(p string) string {
+	if p == "" {
+		return registry.ProtocolResponses
+	}
+	return p
 }
 
 // toWire 转注册表配置行（⛔ 缺任何必备字段 —— 与 9.2 启动校验一致）。
@@ -300,7 +311,7 @@ func (e epSpec) toWire() map[string]any {
 		"model":             e.model,
 		"upstream_model":    e.upstreamModel,
 		"provider_name":     e.provider,
-		"protocol":          "responses",
+		"protocol":          protocolOrDefault(e.protocol),
 		"context_window":    e.ctxWindow,
 		"max_output_tokens": e.maxOut,
 		"capabilities": map[string]any{
