@@ -23,19 +23,19 @@ import (
 // 若让 agent 自己维护一份费率表：两份真相 ⇒ 网关涨价后 agent 仍按旧价预扣 ⇒
 // 预扣不足 ⇒ 余额被击穿。所以费率必须由网关下发，agent 只缓存快照。
 //
-// ⚠️ 单位统一成**微元 / 1M tokens 的整数**（1 元 = 1e6 微元）：
-// agent 侧要做精确的整数累加，浮点「元」会在乘除中丢精度。
+// ⚠️ 单位统一成**元 / 1M tokens**（对外报价单位）：
+// 下游按元做预扣；网关内部仍用整数做精确累加，不改变对外口径。
 
 // rateItem 是 `/v1/rates` 的一项（只含预扣需要的字段，不暴露内部快照标识）。
 type rateItem struct {
 	Model string `json:"model"`
-	// InputMicrosPerMTok 是未缓存输入单价（微元 / 1M tokens）。
-	InputMicrosPerMTok int64 `json:"input_micros_per_mtok"`
-	// OutputMicrosPerMTok 是输出单价（含 reasoning，微元 / 1M tokens）。
-	OutputMicrosPerMTok int64 `json:"output_micros_per_mtok"`
-	// CacheReadMicrosPerMTok 是缓存命中读单价（微元 / 1M tokens）；
+	// InputCNYPerMTok 是未缓存输入单价（元 / 1M tokens）。
+	InputCNYPerMTok float64 `json:"input_cny_per_mtok"`
+	// OutputCNYPerMTok 是输出单价（含 reasoning，元 / 1M tokens）。
+	OutputCNYPerMTok float64 `json:"output_cny_per_mtok"`
+	// CacheReadCNYPerMTok 是缓存命中读单价（元 / 1M tokens）；
 	// 显式/隐式两档取**较高**者 —— 预扣要保守，低估会让余额被击穿。
-	CacheReadMicrosPerMTok int64 `json:"cache_read_micros_per_mtok"`
+	CacheReadCNYPerMTok float64 `json:"cache_read_cny_per_mtok"`
 	// PeakMultiplier 是峰时倍率（1 = 无峰谷）；预扣按它放大。
 	PeakMultiplier float64 `json:"peak_multiplier"`
 	// ContextWindow 是上下文长度（tokens）；0 = 费率表未列。
@@ -49,12 +49,12 @@ func rateItemOf(rate *cost.ModelRate) rateItem {
 	}
 	cacheRead := math.Max(rate.CacheReadExplicitCNY, rate.CacheReadImplicitCNY)
 	return rateItem{
-		Model:                  rate.Model,
-		InputMicrosPerMTok:     int64(math.Round(rate.InputPriceCNY * 1e6)),
-		OutputMicrosPerMTok:    int64(math.Round(rate.OutputPriceCNY * 1e6)),
-		CacheReadMicrosPerMTok: int64(math.Round(cacheRead * 1e6)),
-		PeakMultiplier:         rate.PeakMultiplier,
-		ContextWindow:          rate.ContextWindow,
+		Model:               rate.Model,
+		InputCNYPerMTok:     rate.InputPriceCNY,
+		OutputCNYPerMTok:    rate.OutputPriceCNY,
+		CacheReadCNYPerMTok: cacheRead,
+		PeakMultiplier:      rate.PeakMultiplier,
+		ContextWindow:       rate.ContextWindow,
 	}
 }
 

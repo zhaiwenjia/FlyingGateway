@@ -4,13 +4,14 @@
 package server
 
 import (
-	"bytes"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -18,7 +19,23 @@ import (
 	"github.com/zhaiwenjia/FlyingGateway/internal/telemetry"
 )
 
-// TestResponsesStreamCarriesCost R20：Responses 流式的末帧必须带 usage.cost_micros > 0。
+// streamCostCNY 解析流式响应里最后一个 cost_cny 并断言 > 0。
+// 不用字符串包含 ":0" 判零 —— 0.000500 也会被 ":0" 前缀误判。
+func streamCostCNY(t *testing.T, body []byte) float64 {
+	t.Helper()
+	re := regexp.MustCompile(`"cost_cny":([0-9]+(?:\.[0-9]+)?)`)
+	ms := re.FindAllSubmatch(body, -1)
+	if len(ms) == 0 {
+		t.Fatalf("流式末帧没有 cost_cny：%s", body)
+	}
+	v, err := strconv.ParseFloat(string(ms[len(ms)-1][1]), 64)
+	if err != nil || v <= 0 {
+		t.Fatalf("cost_cny = %q，期望可解析且 > 0：%s", string(ms[len(ms)-1][1]), body)
+	}
+	return v
+}
+
+// TestResponsesStreamCarriesCost R20：Responses 流式的末帧必须带 usage.cost_cny > 0。
 func TestResponsesStreamCarriesCost(t *testing.T) {
 	sample, err := os.ReadFile(filepath.Join("..", "adapter", "testdata", "real", "mimo_responses_stream_real.sse"))
 	if err != nil {
@@ -69,16 +86,10 @@ func TestResponsesStreamCarriesCost(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("状态 = %d，期望 200；body=%s", resp.StatusCode, body)
 	}
-	if !bytes.Contains(body, []byte(`"cost_micros":`)) {
-		t.Fatalf("Responses 流式末帧没有 cost_micros：%s", body)
-	}
-	// 必须 > 0（0 与「没注入」在账上无法区分）
-	if bytes.Contains(body, []byte(`"cost_micros":0`)) {
-		t.Fatalf("cost_micros 为 0（未计价）：%s", body)
-	}
+	streamCostCNY(t, body)
 }
 
-// TestMessagesStreamCarriesCost R20：Messages 流式的末帧必须带 usage.cost_micros > 0。
+// TestMessagesStreamCarriesCost R20：Messages 流式的末帧必须带 usage.cost_cny > 0。
 func TestMessagesStreamCarriesCost(t *testing.T) {
 	sample, err := os.ReadFile(filepath.Join("..", "adapter", "testdata", "real", "anthropic_stream_real.sse"))
 	if err != nil {
@@ -129,10 +140,5 @@ func TestMessagesStreamCarriesCost(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("状态 = %d，期望 200；body=%s", resp.StatusCode, body)
 	}
-	if !bytes.Contains(body, []byte(`"cost_micros":`)) {
-		t.Fatalf("Messages 流式末帧没有 cost_micros：%s", body)
-	}
-	if bytes.Contains(body, []byte(`"cost_micros":0`)) {
-		t.Fatalf("cost_micros 为 0（未计价）：%s", body)
-	}
+	streamCostCNY(t, body)
 }

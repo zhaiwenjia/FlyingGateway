@@ -9,13 +9,19 @@ import (
 	"strconv"
 )
 
+// formatCostYuan 把内部整数费用（1e-6 元）格式化为对外的人民币元字符串（6 位小数）。
+// 对外字段统一用元；内部整数只用于精确累加，避免浮点累计误差。
+func formatCostYuan(costMicros int64) string {
+	return strconv.FormatFloat(float64(costMicros)/1e6, 'f', 6, 64)
+}
+
 // 费用回传（SDD 20261130-user-billing §3.2）。
 //
 // 为什么两处都要带：网关的非流式响应能带头，但**流式响应头在首帧就发出去了**
 // （见 respond.go 里那段注释），费用终值要到末帧才知道 ⇒ 流式只能把费用塞进
 // 最后一帧的 usage。业界同款：OpenRouter / Infron 都在流式末帧给 cost。
 
-// injectCostIntoBody 往非流式响应体的 `usage.cost_micros` 注入费用（微元）。
+// injectCostIntoBody 往非流式响应体的 `usage.cost_cny` 注入费用（元，6 位小数）。
 //
 // ⚠️ 用 `map[string]json.RawMessage` 而不是 `map[string]any`：
 // RawMessage 把其它字段**逐字保留**（数字精度、字段顺序、嵌套结构都不动），
@@ -28,10 +34,10 @@ func injectCostIntoBody(body []byte, costMicros int64) ([]byte, error) {
 	}
 	usage := map[string]json.RawMessage{}
 	if raw, ok := top["usage"]; ok && len(raw) > 0 && string(raw) != "null" {
-		// usage 形状坏了不阻断计费：退化成只带 cost_micros 的新 usage。
+		// usage 形状坏了不阻断计费：退化成只带 cost_cny 的新 usage。
 		_ = json.Unmarshal(raw, &usage)
 	}
-	usage["cost_micros"] = json.RawMessage(strconv.FormatInt(costMicros, 10))
+	usage["cost_cny"] = json.RawMessage(formatCostYuan(costMicros))
 	encodedUsage, err := json.Marshal(usage)
 	if err != nil {
 		return body, err
@@ -58,16 +64,16 @@ func injectCostFrameBeforeDone(tail, frame []byte) []byte {
 	return append(append([]byte{}, tail...), frame...)
 }
 
-// buildCostFrame 构造那一帧（`choices` 为空 + usage.cost_micros）。
+// buildCostFrame 构造那一帧（`choices` 为空 + usage.cost_cny）。
 //
 // ⚠️ 字段与 OpenAI 的 `chat.completion.chunk` 对齐：客户端按普通 chunk 解析，
-// 不需要认识「网关专有帧」；不认 `cost_micros` 的实现会原样忽略。
+// 不需要认识「网关专有帧」；不认 `cost_cny` 的实现会原样忽略。
 func buildCostFrame(costMicros int64) []byte {
 	payload := map[string]any{
 		"object":  "chat.completion.chunk",
 		"choices": []any{},
 		"usage": map[string]any{
-			"cost_micros": costMicros,
+			"cost_cny": json.RawMessage(formatCostYuan(costMicros)),
 		},
 		// 标记来源：出现两条 usage 时，调用方能分辨哪条是网关计费口径。
 		"x_gateway_cost": true,
@@ -79,7 +85,7 @@ func buildCostFrame(costMicros int64) []byte {
 	return []byte("data: " + string(b) + "\n\n")
 }
 
-// injectCostIntoLastUsage 把 cost_micros 注入**最后一个带 usage 的 SSE 数据行**。
+// injectCostIntoLastUsage 把 cost_cny 注入**最后一个带 usage 的 SSE 数据行**。
 //
 // 【为什么不追加一帧】Responses 的每个事件必须是 `response.*` 类型、Messages 的每个
 // 事件都带 `type`；自造事件会被对应 SDK 当未知事件静默丢弃，等于没发。注入字段是
@@ -177,7 +183,7 @@ func injectCostIntoPayload(payload []byte, costMicros int64) ([]byte, error) {
 	if raw, ok := inner["usage"]; ok && len(raw) > 0 && string(raw) != "null" {
 		_ = json.Unmarshal(raw, &innerUsage)
 	}
-	innerUsage["cost_micros"] = json.RawMessage(strconv.FormatInt(costMicros, 10))
+	innerUsage["cost_cny"] = json.RawMessage(formatCostYuan(costMicros))
 	encodedUsage, err := json.Marshal(innerUsage)
 	if err != nil {
 		return payload, err

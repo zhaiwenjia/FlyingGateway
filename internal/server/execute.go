@@ -950,7 +950,7 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 		encoder     = newClientEncoder(mode, req.Model)
 		headWritten bool
 		// ⭐ R20：Messages 的 usage 在 `message_delta` 里，而费用要到收口才知道 ⇒
-		// 把这一帧**暂存**，收口时注入 cost_micros 再发（否则客户端只看到 0）。
+		// 把这一帧**暂存**，收口时注入 cost_cny 再发（否则客户端只看到 0）。
 		heldUsageFrame []byte
 	)
 	for _, d := range degs {

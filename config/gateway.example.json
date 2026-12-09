@@ -4,7 +4,7 @@
     {
       "name": "primary",
       "base_url": "https://api.openai.com/v1",
-      "model": "gpt-6-luna",
+      "model": "OpenAI/GPT-6-Luna",
       "upstream_model": "gpt-6-luna",
       "provider_name": "openai",
       "context_window": 1050000,
@@ -33,7 +33,7 @@
     {
       "name": "backup",
       "base_url": "https://api.deepseek.com/v1",
-      "model": "gpt-6-luna",
+      "model": "OpenAI/GPT-6-Luna",
       "upstream_model": "deepseek-flash",
       "provider_name": "deepseek",
       "context_window": 1048576,
@@ -50,7 +50,7 @@
     {
       "name": "local",
       "base_url": "http://127.0.0.1:8000/v1",
-      "model": "gpt-6-luna",
+      "model": "OpenAI/GPT-6-Luna",
       "upstream_model": "mimo-v2.6-flash",
       "provider_name": "xiaomi",
       "context_window": 1048576,
@@ -67,7 +67,7 @@
     {
       "name": "large-context",
       "base_url": "https://api.deepseek.com/v1",
-      "model": "deepseek-flash",
+      "model": "DeepSeek/DeepSeek-V4.1-Flash",
       "upstream_model": "deepseek-flash",
       "provider_name": "deepseek",
       "context_window": 1048576,
@@ -116,8 +116,8 @@
       ],
       "scope": {
         "models": [
-          "gpt-6-luna",
-          "deepseek-flash"
+          "OpenAI/GPT-6-Luna",
+          "DeepSeek/DeepSeek-V4.1-Flash"
         ],
         "endpoints": [
           "primary",
@@ -131,8 +131,7 @@
         "burst_s": 10
       }
     }
-  ]
-  ,
+  ],
   "embeddings": [
     {
       "name": "local-embed",

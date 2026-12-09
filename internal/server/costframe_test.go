@@ -24,8 +24,8 @@ func TestInjectCostIntoBody(t *testing.T) {
 	if !ok {
 		t.Fatal("usage 丢失")
 	}
-	if got := usage["cost_micros"]; got != float64(12345) {
-		t.Fatalf("cost_micros 应为 12345，实得 %v", got)
+	if got := usage["cost_cny"]; got != float64(0.012345) {
+		t.Fatalf("cost_cny 应为 0.012345，实得 %v", got)
 	}
 	// 反向锁：其它字段必须逐字还在（注入不许把响应改样）。
 	if usage["total_tokens"] != float64(7) {
@@ -47,21 +47,21 @@ func TestInjectCostIntoBody_NoUsage(t *testing.T) {
 		t.Fatalf("输出不是合法 JSON: %v", err)
 	}
 	usage, ok := m["usage"].(map[string]any)
-	if !ok || usage["cost_micros"] != float64(7) {
-		t.Fatalf("没有 usage 时应补一个只带 cost_micros 的 usage，实得 %v", m)
+	if !ok || usage["cost_cny"] != float64(0.000007) {
+		t.Fatalf("没有 usage 时应补一个只带 cost_cny 的 usage，实得 %v", m)
 	}
 }
 
 // TestInjectCostFrameBeforeDone 是流式末帧注入的判据（AC-05）。
 func TestInjectCostFrameBeforeDone(t *testing.T) {
 	tail := []byte("data: {\"choices\":[]}\n\ndata: [DONE]\n\n")
-	frame := []byte("data: {\"choices\":[],\"usage\":{\"cost_micros\":42}}\n\n")
+	frame := []byte("data: {\"choices\":[],\"usage\":{\"cost_cny\":0.000042}}\n\n")
 	out := injectCostFrameBeforeDone(tail, frame)
-	if !bytes.Contains(out, []byte(`"cost_micros":42`)) {
+	if !bytes.Contains(out, []byte(`"cost_cny":0.000042`)) {
 		t.Fatalf("费用帧未注入：%s", out)
 	}
 	// ⚠️ 必须在 [DONE] 之前：SDK 遇到 [DONE] 就结束，之后的帧会被丢弃。
-	iCost := bytes.Index(out, []byte(`"cost_micros":42`))
+	iCost := bytes.Index(out, []byte(`"cost_cny":0.000042`))
 	iDone := bytes.Index(out, []byte("[DONE]"))
 	if iCost < 0 || iDone < 0 || iCost > iDone {
 		t.Fatalf("费用帧必须在 [DONE] 之前（cost=%d done=%d）：%s", iCost, iDone, out)
@@ -70,9 +70,9 @@ func TestInjectCostFrameBeforeDone(t *testing.T) {
 
 // TestInjectCostFrameBeforeDone_NoDone 覆盖上游没发 [DONE] 的形态（追加）。
 func TestInjectCostFrameBeforeDone_NoDone(t *testing.T) {
-	frame := []byte("data: {\"cost_micros\":1}\n\n")
+	frame := []byte("data: {\"cost_cny\":0.000001}\n\n")
 	out := injectCostFrameBeforeDone([]byte("data: {}\n\n"), frame)
-	if !bytes.Contains(out, []byte(`"cost_micros":1`)) {
+	if !bytes.Contains(out, []byte(`"cost_cny":0.000001`)) {
 		t.Fatalf("没有 [DONE] 时应追加，实得 %s", out)
 	}
 }
@@ -86,15 +86,15 @@ func TestInjectCostIntoLastUsage(t *testing.T) {
 		"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}\n\n")
 	out := injectCostIntoLastUsage(tail, 7)
 	blocks := bytes.SplitAfter(out, []byte("\n\n"))
-	if !bytes.Contains(blocks[len(blocks)-2], []byte(`"cost_micros":7`)) {
+	if !bytes.Contains(blocks[len(blocks)-2], []byte(`"cost_cny":0.000007`)) {
 		t.Fatalf("最后一个 usage 未注入费用：%s", out)
 	}
 	// 反向锁：首个 usage（input_tokens:3 的那个）不得被改
-	if bytes.Contains(blocks[1], []byte("cost_micros")) {
+	if bytes.Contains(blocks[1], []byte("cost_cny")) {
 		t.Errorf("早先事件的 usage 被改动（应只改最后一个）：%s", blocks[1])
 	}
 	// 无 usage 的块原样
-	if bytes.Contains(blocks[0], []byte("cost_micros")) {
+	if bytes.Contains(blocks[0], []byte("cost_cny")) {
 		t.Error("无 usage 的事件被塞了字段")
 	}
 }

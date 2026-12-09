@@ -372,22 +372,21 @@ func TestLoadExampleConfig(t *testing.T) {
 	if !strings.Contains(local.BaseURL, "127.0.0.1") {
 		t.Errorf("本地端点 base_url = %q, want 含 127.0.0.1（环回地址，统一 SDD 9.2 出网一致性）", local.BaseURL)
 	}
-	ep, err := r.Lookup("gpt-6-luna")
+	ep, err := r.Lookup("OpenAI/GPT-6-Luna")
 	if err != nil {
-		t.Fatalf("Lookup(gpt-6-luna) 报错: %v", err)
+		t.Fatalf("Lookup(OpenAI/GPT-6-Luna) 报错: %v", err)
 	}
 	if ep.Name != "primary" {
-		t.Errorf("Lookup(gpt-6-luna) = %q, want primary（priority 最小）", ep.Name)
+		t.Errorf("Lookup(OpenAI/GPT-6-Luna) = %q, want primary（priority 最小）", ep.Name)
 	}
 	if got := r.FallbackChains[routing.FailContextWindow]; !reflect.DeepEqual(got, []string{"large-context"}) {
 		t.Errorf("FallbackChains[context_window] = %v, want [large-context]", got)
 	}
 }
 
-// TestLoadGatewayConfig 断言 config/gateway.json（2026-11-17 全 key 实测 7/7 PASS 的注册表）
-// 能被 Load 成功加载，且每个端点「端点名 = 模型名 = 上游模型名」三者逐字相同 ——
-// 正式配置真名直出：不设别名（model != upstream_model 即别名），端点名也不另起；
-// 别名与独立端点名只在 gateway.example.json 里演示（2026-11-21 口径）。
+// TestLoadGatewayConfig 断言 config/gateway.json（2026-12-08：11 端点）能被 Load 成功加载，
+// 且对外展示名（name / model）与内部代号（upstream_model）分离：
+// 对外名是「供应商/模型」展示名，upstream_model 是出站用的官方模型 ID。
 // 手动复核：export PATH="/opt/homebrew/bin:$PATH" && go test ./internal/registry/ -run TestLoadGatewayConfig -v
 func TestLoadGatewayConfig(t *testing.T) {
 	r, err := Load(filepath.Join("..", "..", "config", "gateway.json"))
@@ -395,15 +394,21 @@ func TestLoadGatewayConfig(t *testing.T) {
 		t.Fatalf("正式配置加载失败: %v", err)
 	}
 	list := r.List()
-	if len(list) != 7 {
-		t.Fatalf("正式配置端点数 = %d, want 7", len(list))
+	if len(list) != 11 {
+		t.Fatalf("正式配置端点数 = %d, want 11", len(list))
 	}
 	for _, ep := range list {
 		if ep.Name != ep.Model {
-			t.Errorf("端点名与模型名不同: name = %q, model = %q（端点名须与模型名相同）", ep.Name, ep.Model)
+			t.Errorf("端点名与对外模型名不同: name = %q, model = %q（端点名须与展示名相同）", ep.Name, ep.Model)
 		}
-		if ep.Model != ep.UpstreamModel {
-			t.Errorf("端点 %q 用别名: model = %q, upstream_model = %q（正式配置要求同值）", ep.Name, ep.Model, ep.UpstreamModel)
+		if !strings.Contains(ep.Model, "/") {
+			t.Errorf("端点 %q 的对外 model = %q 未带供应商前缀", ep.Name, ep.Model)
+		}
+		if ep.UpstreamModel == "" {
+			t.Errorf("端点 %q 缺 upstream_model（内部代号）", ep.Name)
+		}
+		if ep.Model == ep.UpstreamModel {
+			t.Errorf("端点 %q 的展示名与内部代号相同: %q（须分离）", ep.Name, ep.Model)
 		}
 		got, err := r.Lookup(ep.Model)
 		if err != nil {

@@ -17,7 +17,6 @@ import (
 	"github.com/zhaiwenjia/FlyingGateway/internal/security"
 	"github.com/zhaiwenjia/FlyingGateway/internal/stream"
 	"github.com/zhaiwenjia/FlyingGateway/internal/usage"
-	"strconv"
 )
 
 // 本文件承载客户端侧响应装配与收口（统一 SDD 3.4 出站编码 / 3.7 终止帧 / 5.6 计费）：
@@ -250,12 +249,10 @@ func (s *Server) writeOutcome(w http.ResponseWriter, r *http.Request, h *execHan
 	// ⚠️ 流式响应头在首帧已发出、费用终值在末帧才知 ⇒ 流式不带费用头（费用以计费
 	// 日志 + 末帧 usage 为准，见接入契约）。
 	if c, ok := s.currentCost(h); ok {
-		w.Header().Set("X-Gateway-Cost-CNY", strconv.FormatFloat(c.CostCNY, 'f', 4, 64))
+		w.Header().Set("X-Gateway-Cost-CNY", formatCostYuan(c.CostMicros))
 		w.Header().Set("X-Gateway-Cost-Source", string(c.Source))
-		// ⚠️ 2026-11-30（SDD 20261130-user-billing §3.2）：整数微元是**权威口径**，
-		// 浮点 CNY 头只为兼容保留。同时把同一个值写进响应体的 usage，
-		// 让「只拿 body 的客户端」（如本仓 LLMClient）也能读到，两条路同源。
-		w.Header().Set("X-Gateway-Cost-Micros", strconv.FormatInt(c.CostMicros, 10))
+		// 对外费用单位统一为元（6 位小数）；内部整数只用于精确累加。
+		// 头与响应体 usage 同源同值，只拿 body 的客户端也能读到。
 		if injected, ierr := injectCostIntoBody(body, c.CostMicros); ierr == nil {
 			body = injected
 		} else {
