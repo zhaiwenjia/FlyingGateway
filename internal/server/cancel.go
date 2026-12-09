@@ -205,13 +205,39 @@ func (h *execHandle) markUpstreamStarted() { h.started.Store(true) }
 // noteFrameRead 记一次上游帧读取（SC-2：取消后不再读取的观测量）。
 func (h *execHandle) noteFrameRead() { h.framesRead.Add(1) }
 
-// noteFrameForwarded 记一次客户端转发；取消触发后转发的 token 计入
-// tokens_after_cancel（SC-4 应为 0）。
-func (h *execHandle) noteFrameForwarded(tokens int64) {
-	h.framesForwarded.Add(1)
+// beginForward 返回本次转发是否允许，以及这一帧是否属于「取消触发之后」的转发
+// （afterCancel=true ⇒ 交给 noteFrameForwarded 计入 tokens_after_cancel，SC-4）。
+//
+// ⚠️【修复 2026-12-09】判定与归属必须来自同一把锁下的同一个状态快照。
+// 现象：TestCancelGracePeriodDeferred 偶发报「窗口内 tokens_after_cancel = 1，期望 0」
+// （实测 -count=20 里 4 次红），而同一次快照的 FramesForwarded / FramesRead 均符合预期
+// ⇒ 并不是真的多转了一帧，是那一帧的记账落在了 detectedAt 之后。
+// 根因：调用方原先分两次无锁读 isCancelPending / isCancelled 判定可转发，写成功后再由
+// noteFrameForwarded 按「记账那一刻的 detectedAt」归类；两者之间被 trigger(client_disconnect)
+// 插入时，检测前已发出的帧就被归成了检测后转发。
+// 为什么这么修：一帧的归属应由「发起写时的状态」决定，而不是「记账时的状态」；把两次
+// 状态读取合成一次并让结果随帧携带，观测量才与事实一致（⛔ 不把锁覆盖到 w.Write ——
+// 持锁写会阻塞 trigger 与观测快照）。
+// 不修会怎样：SC-4 的 tokens_after_cancel 随调度抖动在 0/1 之间跳，用例偶发红；真实环境里
+// 「取消后仍在计费」的告警会被检测前发出的正常帧误触发，排查方向从一开始就跑偏。
+func (h *execHandle) beginForward() (allow, afterCancel bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.detectedAt.IsZero() {
+	// 与原先的「!isCancelPending() && !isCancelled()」等价：延迟窗口内与取消终态都不许转发。
+	if h.state == stateCancelPending || h.state == stateCancelled {
+		return false, false
+	}
+	// detectedAt 只在 trigger 进 CANCEL_PENDING 与 doCancelLocked 进终态时置位，而这两种状态
+	// 上面都已拒绝 ⇒ 当前实现下这里恒为 false。保留该返回值是把它当不变量：将来若新增一条
+	// 放行路径，tokens_after_cancel 会立刻反映出来，而不是悄悄归零。
+	return true, !h.detectedAt.IsZero()
+}
+
+// noteFrameForwarded 记一次客户端转发；afterCancel 是「发起这次写时的状态」，
+// 只有检测到取消之后才发起的写才把 token 计入 tokens_after_cancel（SC-4 应为 0）。
+func (h *execHandle) noteFrameForwarded(tokens int64, afterCancel bool) {
+	h.framesForwarded.Add(1)
+	if afterCancel {
 		h.tokensAfter.Add(tokens)
 	}
 }
