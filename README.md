@@ -97,7 +97,7 @@
 | 虚拟 key 内省 | 静态 `callers` 未命中时问 NGAS；active 5s / inactive 30s 缓存；依赖不可用 fail-closed | 6.5 |
 | 数据面 TLS | 非环回（含全接口 / 主机名）强制加密，最低 TLS 1.2；`-tls-client-ca` 可选 mTLS | 七 |
 | 两段式停机 | readiness 503 摘流量 → 排空在途（默认 10s）→ 超时强制取消 | 5.6 |
-| 费用回传 | 非流式 `usage.cost_cny`（元，6 位小数）；流式末帧；取消 / 失败同样回传 | 6.2 |
+| 费用回传 | `usage.cost_yuan`（元，字符串，小数点后 6 位）：非流式注入响应体；流式注入最后一个带 usage 的事件；取消 / 失败同样回传 | 6.2 |
 | 流式与断连检测 | SSE 逐帧转发、断连延迟上界检测、usage 末帧归一 | 6.2 |
 | 显式取消 | `X-Client-Request-Id` + `/v1/cancel`，在途 409 语义、fire-and-forget | 6.1 |
 | 错误九分类 | 归一 type + 具体 code；429 一律带 `Retry-After`；网关不重试 | 6.3 |
@@ -389,11 +389,13 @@ part 数组：`{type:"text", text}` / `{type:"image_url", image_url:{url}}`）�
 分列在 `*_tokens_details`，不打折并入）；`output`/`completion` 侧含 `reasoning_tokens` 维度。
 所有 usage 经逐家归一（MiMo 两拍收口、Kimi `choices[0].usage` 等差异在适配层抹平）。
 
-**费用回传（`usage.cost_cny`）**：计量结果按**元**回传（6 位小数）—— 非流式注入响应体
-`usage.cost_cny`；Chat 流式在 `data: [DONE]` **之前**追加一帧
-`{"object":"chat.completion.chunk","choices":[],"usage":{"cost_cny":0.000500},"x_gateway_cost":true}`
-（放在 `[DONE]` 之后客户端会直接丢弃）；Responses / Messages 流式注入**最后一个带 usage 的事件**
-（不造新事件类型，避免对应 SDK 当未知事件丢弃）。取消 / 失败路径同样回传已发生费用（R20）。
+**费用回传（`usage.cost_yuan`）**：计量结果按**元**回传（**字符串**，小数点后 6 位，
+例如 `"0.000500"`）—— 非流式注入响应体的 usage：Responses / Messages 是 `usage.cost_yuan`，
+Gemini 是 `usageMetadata.cost_yuan`；流式注入**最后一个携带 usage 的事件**：Responses 的
+`response.completed` / `response.incomplete`、Messages 的 `message_delta`、Gemini 每个带
+`usageMetadata` 的 SSE 块（累计值，末帧即终值）。**不造新事件类型**（避免对应 SDK 当未知事件
+丢弃）；非流式同时保留 `X-Gateway-Cost-CNY` 响应头（同一取数口、同值）。取消 / 失败路径同样
+回传已发生费用（R20）。
 
 **输入 / 输出 · `POST /v1/messages`（Anthropic Messages）**：
 

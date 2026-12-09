@@ -5,6 +5,7 @@ package cost
 
 import (
 	"math"
+	"math/big"
 	"time"
 
 	"github.com/zhaiwenjia/FlyingGateway/internal/core"
@@ -72,18 +73,36 @@ func CalculateCost(usage *core.Usage, rate *ModelRate, callTime time.Time) core.
 		estimated = true
 	}
 
-	// 4. 分项计算（单位：元 / 1M tokens → 元），保持全精度，⛔ 不在此处舍入
-	inputCost := float64(usage.InputTokensUncached) * inputPrice * multiplier / 1e6
-	cacheReadCost := float64(usage.CacheReadTokens) * cacheReadPrice * multiplier / 1e6
-	cacheWriteCost := float64(usage.CacheWriteTokens) * cacheWritePrice * multiplier / 1e6
-	outputCost := float64(usage.OutputTokens) * outputPrice * multiplier / 1e6
+	// 4. 分项计算（单位：元 / 1M tokens → 元）——**有理数精确算**，⛔ 不经 float 舍入。
+	//
+	// ⚠️【2026-12-09 复核缺陷 2】旧实现先算 float 再 `round4` 到 4 位小数、
+	// 然后才转 CostYuan6 ⇒ 对外虽打印 6 位，第 5/6 位恒为 0；
+	// 0.000049 元会被抹成 0（等于免费）、0.0123456 变成 0.012300。
+	// 根因：round4 是「展示精度」，却被当成了「记账精度」。
+	// 为什么用 big.Rat：费率是 decimal 的 float 表示、token 是整数，二者相乘再除 1e6
+	// 在有理数上无误差；最后一次性四舍五入到 1e-6 元，与「元 + 小数点后 6 位」口径一致。
+	// ⛔ 不要改回 float：float 累加在 1e-6 量级上会出现 0.000001 的抖动。
+	mRat := new(big.Rat).SetFloat64(multiplier)
+	inRat := costComponent(usage.InputTokensUncached, inputPrice, mRat)
+	readRat := costComponent(usage.CacheReadTokens, cacheReadPrice, mRat)
+	writeRat := costComponent(usage.CacheWriteTokens, cacheWritePrice, mRat)
+	outRat := costComponent(usage.OutputTokens, outputPrice, mRat)
 
 	// 5. 求和后统一舍入一次（⛔ 不要对每个分项先舍入再相加）
-	total := inputCost + cacheReadCost + cacheWriteCost + outputCost
+	totalRat := new(big.Rat).Add(inRat, readRat)
+	totalRat.Add(totalRat, writeRat)
+	totalRat.Add(totalRat, outRat)
+	total := ratFloat(totalRat)
+	inputCost := ratFloat(inRat)
+	cacheReadCost := ratFloat(readRat)
+	cacheWriteCost := ratFloat(writeRat)
+	outputCost := ratFloat(outRat)
 
 	return core.Cost{
-		CostCNY:           round4(total),
-		CostYuan6:         core.Yuan6FromFloat(round4(total)),
+		// CostCNY 保持既有契约：4 位小数的展示值。
+		CostCNY: round4(total),
+		// CostYuan6 是记账口径：由**精确和**直接定点到 1e-6 元，不经过 round4。
+		CostYuan6:         yuan6OfRat(totalRat),
 		CostUSD:           round4(total / usdToCNY),
 		InputCostCNY:      round4(inputCost),
 		CacheReadCostCNY:  round4(cacheReadCost),
@@ -106,11 +125,13 @@ func FromUSDTicks(ticks int64, rate *ModelRate) core.Cost {
 	if ticks < 0 {
 		ticks = 0 // 自报负值属协议异常，按 0 落账（⛔ 不产生负数）
 	}
-	usd := float64(ticks) / 1e10
-	cny := round4(usd * usdToCNY)
+	// 与 CalculateCost 同一口径：先精确算、最后一次性定点（⛔ 不先 round4 再转）。
+	usdRat := new(big.Rat).SetFrac64(ticks, 10_000_000_000)
+	cnyRat := new(big.Rat).Mul(usdRat, new(big.Rat).SetFloat64(usdToCNY))
+	usd := ratFloat(usdRat)
 	c := core.Cost{
-		CostCNY:   cny,
-		CostYuan6: core.Yuan6FromFloat(cny),
+		CostCNY:   round4(ratFloat(cnyRat)),
+		CostYuan6: yuan6OfRat(cnyRat),
 		CostUSD:   round4(usd),
 		Source:    core.CostProviderReported,
 	}
@@ -120,6 +141,59 @@ func FromUSDTicks(ticks int64, rate *ModelRate) core.Cost {
 		c.RateSnapshot = rate.Model + "@" + rate.SnapshotDate + "-provider-reported"
 	}
 	return c
+}
+
+// costComponent 算一个分项：tokens × 单价 / 1e6 × 倍率（全程有理数，元）。
+func costComponent(tokens int64, price float64, multiplier *big.Rat) *big.Rat {
+	out := new(big.Rat).SetFrac64(tokens, 1_000_000)
+	p := new(big.Rat).SetFloat64(price)
+	if p == nil { // NaN/Inf 属费率表损坏；按 0 计，由 Estimated 语义兜底
+		return new(big.Rat)
+	}
+	out.Mul(out, p)
+	if multiplier != nil {
+		out.Mul(out, multiplier)
+	}
+	return out
+}
+
+// ratFloat 有理数 → float（只用于 CostCNY/USD 与分项展示，⛔ 不参与记账）。
+func ratFloat(r *big.Rat) float64 {
+	if r == nil {
+		return 0
+	}
+	f, _ := r.Float64()
+	return f
+}
+
+// yuan6OfRat 元（有理数）→ core.Yuan6：四舍五入到 1e-6 元，half away from zero。
+//
+// ⚠️ 为什么不用 math.Round(f*1e6)：先把有理数转 float 再乘会引入二进制误差，
+// 在 0.000049 这类边界上可能差 1 个微元；QuoRem + 余数比较是精确的。
+func yuan6OfRat(r *big.Rat) core.Yuan6 {
+	if r == nil {
+		return 0
+	}
+	scaled := new(big.Rat).Mul(r, big.NewRat(1_000_000, 1))
+	q := new(big.Int)
+	rem := new(big.Int)
+	q.QuoRem(scaled.Num(), scaled.Denom(), rem) // 向零截断
+	twice := new(big.Int).Abs(rem)
+	twice.Lsh(twice, 1) // 2×|余数|
+	if twice.Cmp(scaled.Denom()) >= 0 {
+		if scaled.Sign() < 0 {
+			q.Sub(q, big.NewInt(1))
+		} else {
+			q.Add(q, big.NewInt(1))
+		}
+	}
+	if !q.IsInt64() {
+		if q.Sign() < 0 {
+			return core.Yuan6(math.MinInt64)
+		}
+		return core.Yuan6(math.MaxInt64)
+	}
+	return core.Yuan6(q.Int64())
 }
 
 // cacheReadPriceFor 按缓存命中档位取价（5.7「缓存命中档位」）：

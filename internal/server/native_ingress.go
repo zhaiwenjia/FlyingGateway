@@ -626,7 +626,8 @@ func (s *Server) recordUpstreamUsage(h *execHandle, ep *registry.Endpoint, _ str
 	s.logger.Info("upstream 执行计费",
 		"client_request_id", h.id,
 		"upstream_model", ep.UpstreamModel,
-		"cost_cny", c.CostCNY,
+		// 与响应体/响应头同源同值；字符串避免日志消费方再按 float 解析一次。
+		"cost_yuan", c.CostYuan6.String(),
 		"cost_source", string(c.Source),
 		"usage_estimated", u.Estimated,
 	)
