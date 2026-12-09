@@ -409,6 +409,14 @@ func newEnv(t *testing.T, eps func(base string) []epSpec, chains map[string][]st
 		AllowLoopbackEgress: true, // 假上游在 127.0.0.1（统一 SDD 8.2 环回可配放行）
 		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
+	// ⚠️ 2026-12-10（调用方鉴权默认拒绝）：生产默认强制鉴权 —— callers 为空
+	// 也 401。测试基座里绝大多数用例是为路由 / 翻译 / 流式准备的，不关心鉴权
+	// ⇒ 无 callers 时在这里**显式**开开放模式（等价修复前的默认行为）。
+	// 要测鉴权的用例自行构造 Options（见 caller_required_test.go），⛔ 不要
+	// 靠这个默认值去断言「没 key 也能过」。
+	if len(reg.Callers) == 0 && !reg.VirtualKeys.Enabled {
+		opts.AllowAnonymous = true
+	}
 	if tweak != nil {
 		tweak(&opts)
 	}

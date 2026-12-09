@@ -65,7 +65,7 @@
 **请求生命周期**（成功路径八步，错误锚点见 6.3）：
 
 1. **解码归一** —— 三形入口解码为统一请求契约；入口协议与模型族绑定在此判定（违配 400 `ingress_protocol_mismatch`）。
-2. **调用方鉴权** —— `callers` 非空时校验 key（401，三态同形防枚举）与 scope（模型集 / 端点集 / 预算，403 `scope_exceeded`），判定写审计。
+2. **调用方鉴权** —— **默认强制**校验 key（401，三态同形防枚举；`callers` 为空也拒绝，开放模式只由 `--allow-open` 显式开启）与 scope（模型集 / 端点集 / 预算，403 `scope_exceeded`），判定写审计。
 3. **入站校验** —— 模型别名查注册表（404 `model_not_found`）、估算输入 + 输出上限对上下文窗口（400 `context_exceeded`）、护栏（403）、请求体 32 MB（413）。
 4. **配额裁决** —— 按登记的契约桶（`tpm` / `rpm` / `burst_s`）、调用方桶、在途并发位与过载闸逐道判定；超限 429 + `Retry-After`；发起前按 `max_tokens` 预估扣减、收口按实际用量结算。
 5. **路由与熔断** —— `strategy` 选端点；熔断命中时直接返回 502 `endpoint_cooling`（⛔ 不换端点/模型，降级由 NGAS 负责）。
@@ -181,7 +181,8 @@ go run ./cmd/gateway -config config/gateway.example.json -rates config/rates.jso
 prompt 与 API key）⇒ 本机起服务请显式绑环回（上面示例的 `-listen 127.0.0.1:8080`）；
 对外部署给 `-tls-cert` / `-tls-key`，非环回**强制** TLS（可选 `-tls-client-ca` 开 mTLS）。
 启动日志走 stderr，`{"status":"ok"}` 出现即就绪。
-⚠️ **2026-12-02 起**：`callers` 为空且监听非环回 ⇒ **拒绝启动**（R15：无鉴权开放网关，任何能连到该端口的人都能烧上游额度）。本机单机调试用 `-listen 127.0.0.1:8080`；确实要开放且无调用方登记时，显式加 `--allow-open` 承认风险。
+⚠️ **2026-12-02 起**：`callers` 为空且监听非环回 ⇒ **拒绝启动**（R15：无鉴权开放网关，任何能连到该端口的人都能烧上游额度）。
+⚠️ **2026-12-10 起（R25）**：**环回不再豁免** —— `callers` 为空且未启用 `virtual_keys` 时，**任何监听地址**都拒绝启动；本机任意进程同样能用网关自己的上游凭据烧额度。要保留无鉴权形态，必须显式加 `--allow-open`（启动日志会打 WARN 承认风险）。
 
 可选开关（全表见「七、运行参数」）：
 
@@ -215,9 +216,9 @@ curl http://127.0.0.1:8080/health/readiness
 
 ### 6.1 入口（客户端 → 网关）
 
-OpenAI 兼容 HTTP API。注册表 `callers` 非空、或启用了 `virtual_keys` 内省时，`/v1/*` 须带
-`Authorization: Bearer <key>`（缺失 / 无效 / 过期 ⇒ 401 通用错误，三态不区分防枚举；
-超 scope ⇒ 403 `scope_exceeded`）。调用方登记与密钥生命周期见 6.5。
+OpenAI 兼容 HTTP API。`/v1/*` **默认强制** `Authorization: Bearer <key>`（缺失 / 无效 / 过期 ⇒ 401
+通用错误，三态不区分防枚举；超 scope ⇒ 403 `scope_exceeded`）。`callers` 为空也**不**放行：
+没有登记就没有身份，只有显式 `--allow-open` 才回到无鉴权形态。调用方登记与密钥生命周期见 6.5。
 
 **入口协议与模型族绑定（强制）**：Claude 模型（`provider_name: "anthropic"`）**只走**
 `/v1/messages`（Anthropic 形，由始至终 Anthropic SDK）；其它供应商模型**只走**
@@ -282,7 +283,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 | 头 | 说明 |
 |---|---|
-| `Authorization: Bearer <key>` | 调用方 key（注册表 `callers` 非空时必带；只做调用方鉴权，⛔ 永不发给上游） |
+| `Authorization: Bearer <key>` | 调用方 key（默认必带，`callers` 为空也 401；只做调用方鉴权，⛔ 永不发给上游） |
 | `Content-Type: application/json` | 请求体为 JSON |
 | `X-Client-Request-Id` | 可选。本轮唯一标识，供 `/v1/cancel` 与请求合并；不传则网关生成 |
 
@@ -458,7 +459,7 @@ usage）→ `message_stop`。
 | 400 | `unsupported_capability` | 请求能力超出端点能力（如不支持的 `previous_response_id`） |
 | 400 | `ingress_protocol_mismatch` | 入口协议与模型族错配（Claude 模型须走 `/v1/messages`，其它供应商须走 OpenAI 形入口） |
 | 400 | `invalid_content_part` / `invalid_tool_arguments` / `invalid_tool_schema` | 请求内容或工具定义不合法 |
-| 401 | `unauthorized` | 调用方 API key 缺失 / 无效 / 过期（注册表 `callers` 非空时；三态同形防枚举，归因见审计） |
+| 401 | `unauthorized` | 调用方 API key 缺失 / 无效 / 过期（`/v1/*` 默认强制，`callers` 为空也拒；三态同形防枚举，归因见审计） |
 | 403 | `scope_exceeded` | 超调用方 scope（模型集 / 端点集 / token 预算，见 6.5） |
 | 403 | `content_policy` | 护栏命中 |
 | 403 | `egress_denied` | 出网目标被拒（内网地址；本地环回需 `-allow-loopback`） |
@@ -554,8 +555,12 @@ usage）→ `message_stop`。
 ### 6.5 调用方校验（注册表 `callers`）
 
 调用方的**身份 + 密钥 + 过期 + scope + 配额**在注册表 `callers` 节合一登记（单源）。
-`callers` 为空 ⇒ 开放模式（不校验，本地形态）；非空 ⇒ `/v1/*` 强制鉴权。
-`callers` 为空但启用 `virtual_keys` 内省时**同样强制鉴权**（见下「虚拟 key 内省」）。
+`/v1/*` **默认强制鉴权**：`callers` 为空、且未启用 `virtual_keys` 内省时，请求一律 401，
+启动阶段也直接拒绝（R25）。⛔ 不再有「`callers` 为空 = 开放模式」的隐含默认 ——
+要无鉴权必须显式 `--allow-open`，那是运维对风险的明确承认，不是配置缺失的副作用。
+⚠️ 本仓 `config/gateway.json` 登记了本地 NGAS 的调用方（`ngas`，只存 `FG_CALLER_KEY` 的
+SHA-256）：轮换 key 后用 `printf '%s' '<new-key>' | shasum -a 256` 更新 `key_hash`；
+新增模型 / 端点时同步 `scope.models` / `scope.endpoints`（注册表要求两者显式非空）。
 
 ```json
 "callers": [
@@ -646,7 +651,7 @@ usage）→ `message_stop`。
 | `--tls-client-ca`            | —    | 客户端 CA 路径（给了就启用 mTLS：强制校验每个连入的客户端证书）                 | —                              |
 | `--admin-listen`             | `-a` | 管理面监听地址（须内网 IP，⛔ 不绑公网）                                        | 关闭                            |
 | `--allow-loopback`           | `-L` | 出网校验放行环回地址（本地 Ollama 等）                                          | 关                              |
-| `--allow-open`               | —    | 允许「非环回 + callers 为空」的无鉴权开放网关（默认拒绝）                       | 关                              |
+| `--allow-open`               | —    | 允许「callers 为空」的无鉴权开放网关（默认拒绝；任何监听地址都一样）            | 关                              |
 | `--drain-grace`              | —    | 停机排空窗口：摘流量后等待在途请求收口的最长时间                                | `10s`（≤0 按 10s）            |
 | `--pprof-listen`             | `-p` | pprof 排障端点（只绑环回，⛔ 不绑公网）                                         | 关闭                            |
 | `--cancel-grace`             | `-g` | 延迟取消窗口（0 = 立即取消）                                                    | `0`                           |

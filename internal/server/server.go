@@ -55,9 +55,13 @@ type Options struct {
 	AllowLoopbackEgress bool
 
 	// ---- 调用方校验（registry callers 单源，R-43 / AC-36）----
-	// 调用方登记（哈希 key + 过期 + scope + 配额）全部来自注册表 callers 节：
-	// callers 为空 ⇒ 开放模式（不校验，向后兼容本地形态）；非空 ⇒ /v1/* 强制鉴权，
-	// 缺失 / 无效 / 过期 401、超 scope 403（鉴权面见 caller.go）。
+	// 调用方登记（哈希 key + 过期 + scope + 配额）全部来自注册表 callers 节；
+	// /v1/* **默认强制鉴权**：缺失 / 无效 / 过期 401、超 scope 403（鉴权面见 caller.go）。
+	// callers 为空也**不**放行（2026-12-10 修漏洞：旧实现按空 callers 推断开放模式）。
+
+	// AllowAnonymous 是显式开放模式（--allow-open）：只有为 true 时才不鉴权。
+	// ⛔ 不要用「callers 为空」推断它 —— 配置遗漏必须表现为 401，而不是全开。
+	AllowAnonymous bool
 
 	// MaxInFlight 是过载保护的在途请求数上限（load shedding，锚定实测容量，统一 SDD 7.2
 	// 锚点分离：限流护套餐配额、过载闸护网关自身容量）；≤ 0 = 不启用。
@@ -295,7 +299,8 @@ func New(opts Options) (*Server, error) {
 
 	s.pools = newPoolManager(opts.UpstreamBucketCapacity, opts.UpstreamBucketRefill, opts.RateLimitCooldown, poolLim, opts.Share, onShareError)
 	// 调用方校验面（registry callers 单源）：哈希 key + 过期 + scope + 配额随登记构造。
-	s.callers = newCallerAuth(opts.Registry.Callers, s.logger, opts.Share, onShareError)
+	// ⚠️ allowAnonymous 只来自显式 --allow-open（默认 false ⇒ 空 callers 也 401）。
+	s.callers = newCallerAuth(opts.Registry.Callers, s.logger, opts.Share, onShareError, opts.AllowAnonymous)
 	// 用户专属虚拟 key（REQ-20261205-008）：enabled 时才建 introspection 客户端。
 	// ⚠️ 两家独立：只经 HTTP 问 NGAS，⛔ 不访问它的数据库；enabled=false 时行为逐位不变。
 	if vk := opts.Registry.VirtualKeys; vk.Enabled {

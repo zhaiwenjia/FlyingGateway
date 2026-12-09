@@ -26,9 +26,11 @@ func newEndpointHeaderServer(t *testing.T, eps []epSpec) *httptest.Server {
 	srv, err := New(Options{
 		Registry:            reg,
 		AllowLoopbackEgress: true,
-		Tracer:              telemetry.NewTracer(&telemetry.InMemoryExporter{}),
-		Metrics:             telemetry.NewMetrics(),
-		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+		// 测试脚手架显式开放模式（2026-12-10 起生产默认强制鉴权）。
+		AllowAnonymous: true,
+		Tracer:         telemetry.NewTracer(&telemetry.InMemoryExporter{}),
+		Metrics:        telemetry.NewMetrics(),
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatalf("server.New 失败: %v", err)

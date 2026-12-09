@@ -54,6 +54,11 @@ func loadEndpointRegistryCaps(t *testing.T, refs []string, caps []int64) *regist
 		chosen = append(chosen, ep)
 	}
 	doc["endpoints"] = chosen
+	// ⚠️ 2026-12-10：本夹具只保留**前 N 个端点**，而正式配置的 callers.scope 列的是
+	// 全部模型 / 端点 ⇒ 原样带入会触发加载期自检「scope.models 引用不存在的模型」。
+	// 本用例测的是 /v1/limits，与鉴权无关 ⇒ 临时配置里去掉 callers（鉴权由
+	// caller_required_test.go / caller_virtual_test.go 覆盖）。
+	delete(doc, "callers")
 	out, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatalf("临时配置序列化失败: %v", err)

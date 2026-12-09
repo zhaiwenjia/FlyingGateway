@@ -70,7 +70,7 @@ func TestStaticCallerDoesNotIntrospect(t *testing.T) {
 	srv := introspectServer(t, "ngk_virtual", &hits)
 	defer srv.Close()
 
-	ca := newCallerAuth([]registry.Caller{staticCallerForTest("static", "ck-static")}, nil, nil, nil)
+	ca := newCallerAuth([]registry.Caller{staticCallerForTest("static", "ck-static")}, nil, nil, nil, false)
 	ca.SetIntrospector(introspect.New(srv.URL, "svc", time.Second))
 
 	rec, seen := serveWith(ca, "ck-static")
@@ -90,7 +90,7 @@ func TestVirtualKeyFallback(t *testing.T) {
 	srv := introspectServer(t, "ngk_virtual", &hits)
 	defer srv.Close()
 
-	ca := newCallerAuth([]registry.Caller{staticCallerForTest("static", "ck-static")}, nil, nil, nil)
+	ca := newCallerAuth([]registry.Caller{staticCallerForTest("static", "ck-static")}, nil, nil, nil, false)
 	ca.SetIntrospector(introspect.New(srv.URL, "svc", time.Second))
 
 	rec, seen := serveWith(ca, "ngk_virtual")
@@ -116,7 +116,7 @@ func TestIntrospectUnavailableFailsClosed(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ca := newCallerAuth(nil, nil, nil, nil)
+	ca := newCallerAuth(nil, nil, nil, nil, false)
 	ca.SetIntrospector(introspect.New(srv.URL, "svc", 200*time.Millisecond))
 
 	rec, _ := serveWith(ca, "ngk_anything")
@@ -125,11 +125,25 @@ func TestIntrospectUnavailableFailsClosed(t *testing.T) {
 	}
 }
 
-func TestDisabledIntrospectKeepsOpenMode(t *testing.T) {
-	ca := newCallerAuth(nil, nil, nil, nil) // 既无静态 entries，也未 SetIntrospector
+// TestDisabledIntrospectStillRequiresAuth 是 2026-12-10 漏洞修复的回归锁：
+// 旧语义是「既无静态 entries、也未 SetIntrospector ⇒ 开放模式放行」——
+// 那正是「配置没登记就等于不鉴权」的漏洞根因。修复后必须 401。
+// 反向锁（开放模式仍可用）见 TestExplicitAllowAnonymousStillOpen。
+func TestDisabledIntrospectStillRequiresAuth(t *testing.T) {
+	ca := newCallerAuth(nil, nil, nil, nil, false) // 既无静态 entries，也未 SetIntrospector
+	rec, _ := serveWith(ca, "any-key")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401（无登记 ⇒ 默认拒绝，⛔ 不再按空 callers 推断开放）", rec.Code)
+	}
+}
+
+// TestExplicitAllowAnonymousStillOpen 是上一条的反向锁：只有显式 allowAnonymous
+// （--allow-open）才放行 —— 修法保留单机形态，但必须是显式动作。
+func TestExplicitAllowAnonymousStillOpen(t *testing.T) {
+	ca := newCallerAuth(nil, nil, nil, nil, true)
 	rec, _ := serveWith(ca, "any-key")
 	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200（开放模式行为不变）", rec.Code)
+		t.Fatalf("status = %d, want 200（显式开放模式）", rec.Code)
 	}
 }
 

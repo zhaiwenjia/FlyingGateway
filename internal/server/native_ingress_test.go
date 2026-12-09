@@ -59,7 +59,7 @@ func newNativeEnv(t *testing.T, eps []epSpec) *nativeEnv {
 	reg := writeRegistry(t, eps, nil)
 	srv, err := New(Options{
 		Registry: reg, Tracer: telemetry.NewTracer(&telemetry.InMemoryExporter{}),
-		Metrics: telemetry.NewMetrics(), AllowLoopbackEgress: true,
+		Metrics: telemetry.NewMetrics(), AllowLoopbackEgress: true, AllowAnonymous: true, // 测试脚手架显式开放模式（2026-12-10 起生产默认强制鉴权）。
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {

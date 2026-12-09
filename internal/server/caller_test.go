@@ -298,7 +298,7 @@ func TestCallerIdentityHeadersStripped(t *testing.T) {
 // 拿到的 r.Header 已不含身份类 header（F-37）。⛔ 不靠「上游恰好不转发客户端头」的
 // 结构性巧合过活 —— 本断言对「去掉 Del」变异必红（端到端那条在该变异下仍绿）。
 func TestCallerIdentityHeadersStrippedAtEntry(t *testing.T) {
-	c := newCallerAuth(nil, nil, nil, nil) // 开放模式同样必须剥离
+	c := newCallerAuth(nil, nil, nil, nil, true) // 显式开放模式同样必须剥离
 	var seen http.Header
 	handler := c.wrap(func(w http.ResponseWriter, r *http.Request) {
 		seen = r.Header.Clone()
