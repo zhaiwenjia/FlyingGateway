@@ -191,5 +191,42 @@
       "credential_ref": "EMBEDDING_API_KEY",
       "timeout_s": 60
     }
+  ],
+  "callers": [
+    {
+      "name": "ngas",
+      "keys": [
+        {
+          "key_hash": "0e110f4db099bcddad56a3236863d07ba7d8c768ae38261e379a1fe04e325ddf",
+          "expires_at": "2027-12-31T23:59:59Z"
+        }
+      ],
+      "scope": {
+        "models": [
+          "Qwen/Qwen3.8-Flash",
+          "Zhipu/GLM-5.3-Flash",
+          "DeepSeek/DeepSeek-V4.1-Flash",
+          "Xiaomi/MiMo-V2.6-Flash",
+          "MiniMax/MiniMax-M3.1-Flash",
+          "OpenAI/GPT-6-Luna",
+          "Zhipu/GLM-5.3",
+          "Xiaomi/MiMo-V2.6-Pro",
+          "MiniMax/MiniMax-M4",
+          "Qwen/Qwen4-Max"
+        ],
+        "endpoints": [
+          "Qwen/Qwen3.8-Flash",
+          "Zhipu/GLM-5.3-Flash",
+          "DeepSeek/DeepSeek-V4.1-Flash",
+          "Xiaomi/MiMo-V2.6-Flash",
+          "MiniMax/MiniMax-M3.1-Flash",
+          "OpenAI/GPT-6-Luna",
+          "Zhipu/GLM-5.3",
+          "Xiaomi/MiMo-V2.6-Pro",
+          "MiniMax/MiniMax-M4",
+          "Qwen/Qwen4-Max"
+        ]
+      }
+    }
   ]
 }

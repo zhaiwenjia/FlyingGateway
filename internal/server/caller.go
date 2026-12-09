@@ -93,15 +93,34 @@ type callerAuth struct {
 	// intro 是 NGAS 虚拟 key 的 introspection 客户端（nil = 未启用）。
 	// ⚠️ 两家独立：FG 只经 HTTP 问 NGAS，⛔ 不访问它的数据库。
 	intro introspector
+	// allowAnonymous 是**显式**开放模式（--allow-open）：只有运维明确承认
+	// 「这台机器不鉴权」时才为 true。
+	//
+	// ⚠️⚠️ 2026-12-10（老宅：「这是漏洞，需要修补：没有 token 不能通过校验」）：
+	// 【现象】`config/gateway.json` 没有 callers 节时，`GET /v1/models` 不带
+	//   Authorization 也返回 200、带一个错 key 同样 200 —— 任何本机进程都能
+	//   用网关自己的上游凭据调用模型，而日志里只有正常请求行。
+	// 【根因】旧实现用「entries 为空 && intro==nil」**推断**开放模式：配置
+	//   漏登记 callers（或根本没写这一节）被当成「我要开放」，而不是「我配错了」
+	//   ⇒ 默认值恰好是放行。posture.go 只在**非环回**拦住它，真实部署绑
+	//   127.0.0.1 时静默开放。
+	// 【为什么这个修法】开放模式改为**显式开关**：默认 false ⇒ callers 为空也
+	//   强制鉴权（无 key ⇒ 401），要开放必须 `--allow-open` 并由启动日志告警。
+	//   备选「callers 为空就拒绝启动」会把测试与本地临时实例全挡死；显式开关
+	//   保留单机形态，但把代价摆到明面上。
+	// 【不修会怎样】任何拿到端口的人（本机任意用户 / 开了 --allow-open 的整张网）
+	//   都能无偿消耗上游额度，且审计里看不出异常。
+	allowAnonymous bool
 }
 
-// newCallerAuth 从注册表 callers 构造鉴权面（callers 为空 ⇒ 开放模式，向后兼容
-// 本地单机形态）。限流桶 / 预算器按登记构造（store 非 nil ⇒ 跨实例共享一份配额）。
-func newCallerAuth(callers []registry.Caller, logger *slog.Logger, store share.Store, onShareError func(error)) *callerAuth {
+// newCallerAuth 从注册表 callers 构造鉴权面；allowAnonymous 只在运维显式
+// `--allow-open` 时为 true（默认强制鉴权，callers 为空也不例外）。
+// 限流桶 / 预算器按登记构造（store 非 nil ⇒ 跨实例共享一份配额）。
+func newCallerAuth(callers []registry.Caller, logger *slog.Logger, store share.Store, onShareError func(error), allowAnonymous bool) *callerAuth {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	c := &callerAuth{logger: logger}
+	c := &callerAuth{logger: logger, allowAnonymous: allowAnonymous}
 	for _, cl := range callers {
 		e := &callerEntry{name: cl.Name, scope: cl.Scope, maxInFlight: cl.ConcurrencyLimit}
 		for _, k := range cl.Keys {
@@ -130,8 +149,13 @@ func newCallerAuth(callers []registry.Caller, logger *slog.Logger, store share.S
 }
 
 // enabled 返回是否启用调用方鉴权。
-// 静态 callers 为空但启用了虚拟 key introspect 时同样要鉴权。
-func (c *callerAuth) enabled() bool { return len(c.entries) > 0 || c.intro != nil }
+// ⚠️ 2026-12-10：只有**显式**开放模式（--allow-open）且**没有登记**（entries 与
+// intro 都为空）时才返回 false。旧实现是「callers 为空 ⇒ 不鉴权」，那让配置遗漏
+// 变成了默认放行（漏洞根因）。
+// ⚠️ 登记了 callers 时 --allow-open 不生效：开放开关不该成为绕过已登记身份的捷径。
+func (c *callerAuth) enabled() bool {
+	return !(c.allowAnonymous && len(c.entries) == 0 && c.intro == nil)
+}
 
 // introspector 是 Client / Cache 共有的最小接口（都实现 Lookup）。
 type introspector interface {
@@ -221,7 +245,7 @@ func (c *callerAuth) audit(caller, route, decision, reason, corr string) {
 
 // wrap 是 /v1/* 的强制鉴权中间件：
 //   - 入口先剥离外部身份类 header（F-37，开放模式同样剥离）；
-//   - callers 为空 ⇒ 开放模式直通（向后兼容）；
+//   - 开放模式直通**只**在显式 --allow-open 时成立（⛔ 不再由空 callers 推断）；
 //   - 鉴权失败 ⇒ 401 通用错误（8.1 语义）+ 审计 deny（⛔ 拒绝静默）；
 //   - 鉴权成功 ⇒ 审计 allow，登记与关联号入 ctx（身份 = 网关自设）。
 func (c *callerAuth) wrap(next http.HandlerFunc) http.HandlerFunc {

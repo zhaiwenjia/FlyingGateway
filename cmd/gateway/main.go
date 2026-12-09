@@ -150,7 +150,7 @@ func parseFlags(args []string) (*options, error) {
 	fs.StringVar(&opts.adminListenAddr, "a", "", "同 --admin-listen")
 	fs.BoolVar(&opts.allowLoopback, "allow-loopback", false, "出网校验放行环回地址（本地 Ollama 等，统一 SDD 8.2）")
 	fs.BoolVar(&opts.allowLoopback, "L", false, "同 --allow-loopback")
-	fs.BoolVar(&opts.allowOpen, "allow-open", false, "允许「非环回 + callers 为空」的无鉴权开放网关（R15；默认拒绝）")
+	fs.BoolVar(&opts.allowOpen, "allow-open", false, "允许「callers 为空」的无鉴权开放网关（R25；默认拒绝，任何监听地址都一样）")
 
 	fs.DurationVar(&opts.drainGrace, "drain-grace", 10*time.Second, "停机排空窗口：摘流量后等待在途请求收口的最长时间（R19）")
 	fs.StringVar(&opts.pprofListen, "pprof-listen", "", "pprof 排障端点监听地址（默认关闭；只绑环回 IP，⛔ 不绑公网）")
@@ -318,6 +318,7 @@ func run(args []string, stdout io.Writer) int {
 		UpstreamProbeInterval:  opts.upstreamProbeInterval,
 		UpstreamProbeTimeout:   opts.upstreamProbeTimeout,
 		AllowLoopbackEgress:    opts.allowLoopback,
+		AllowAnonymous:         opts.allowOpen,
 		CancelGracePeriod:      opts.cancelGrace,
 		CancelGraceByProvider:  opts.cancelGraceByProvider,
 		DisconnectPollInterval: detectPollFromBound(opts.detectBound),
@@ -342,11 +343,17 @@ func run(args []string, stdout io.Writer) int {
 		logger.Error("数据面拒绝启动", "err", err)
 		return 1
 	}
-	// ⭐ R15（2026-12-02）：TLS 只证明传输加密，不回答「你是谁」。callers 为空
-	// 且绑非环回时，任何能连到该端口的进程都能直接烧上游额度 ⇒ 默认拒绝启动。
-	if err := server.ValidateAuthPosture(opts.listenAddr, len(reg.Callers), opts.allowOpen); err != nil {
+	// ⭐ R15（2026-12-02）→ R25（2026-12-10）：TLS 只证明传输加密，不回答「你是谁」。
+	// callers 为空（且未启用 virtual_keys）⇒ **任何监听地址**都拒绝启动：
+	// 旧版只在非环回拦截，真实部署绑 127.0.0.1 时静默开放（无 key / 错 key 都 200）。
+	if err := server.ValidateAuthPosture(opts.listenAddr, len(reg.Callers), reg.VirtualKeys.Enabled, opts.allowOpen); err != nil {
 		logger.Error("数据面拒绝启动", "err", err)
 		return 1
+	}
+	// 显式 --allow-open 才允许走到这里：把代价写进启动日志，别让「能跑」掩盖「没鉴权」。
+	if opts.allowOpen && len(reg.Callers) == 0 && !reg.VirtualKeys.Enabled {
+		logger.Warn("开放模式：未登记 callers 且显式给了 --allow-open ⇒ /v1/* 不鉴权",
+			"listen", opts.listenAddr)
 	}
 	var dataTLS *tls.Config
 	if tlsOn {
