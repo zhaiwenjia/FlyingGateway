@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,8 +17,6 @@ import (
 
 	"github.com/zhaiwenjia/FlyingGateway/internal/adapter"
 	"github.com/zhaiwenjia/FlyingGateway/internal/codec/chat"
-	"github.com/zhaiwenjia/FlyingGateway/internal/codec/messages"
-	"github.com/zhaiwenjia/FlyingGateway/internal/codec/responses"
 	"github.com/zhaiwenjia/FlyingGateway/internal/core"
 	gwerrors "github.com/zhaiwenjia/FlyingGateway/internal/errors"
 	"github.com/zhaiwenjia/FlyingGateway/internal/registry"
@@ -39,9 +36,9 @@ import (
 type inboundMode int
 
 const (
+	// modeChat 是唯一剩余入站模式（/v1/chat/completions）。Responses 与 Messages 已改
+	// 原生透传（native_ingress.go），不再经过本管线 —— 它们的 mode 常量随之删除。
 	modeChat inboundMode = iota
-	modeResponses
-	modeMessages
 )
 
 const (
@@ -59,16 +56,6 @@ type clientRequestIDKey struct{}
 // handleChatCompletions 处理 POST /v1/chat/completions。
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	s.handle(w, r, modeChat)
-}
-
-// handleResponses 处理 POST /v1/responses。
-func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
-	s.handle(w, r, modeResponses)
-}
-
-// handleMessages 处理 POST /v1/messages（Anthropic Messages 入口，统一 SDD 3.1 第三入站形）。
-func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
-	s.handle(w, r, modeMessages)
 }
 
 // handle 是双入口共用管线。
@@ -102,14 +89,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, mode inboundMode
 
 	// 2. 入站解析（解析失败 ⇒ 400，⛔ 不发起上游请求）。
 	var req *core.Request
-	switch mode {
-	case modeChat:
-		req, err = chat.DecodeRequest(body)
-	case modeMessages:
-		req, err = messages.DecodeRequest(body)
-	default:
-		req, err = responses.DecodeRequest(body)
-	}
+	req, err = chat.DecodeRequest(body)
 	if err != nil {
 		var de *adapter.DetailError
 		if errors.As(err, &de) && de.Detail != nil {
@@ -142,17 +122,13 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, mode inboundMode
 		return
 	}
 
-	// 入口协议与模型族绑定（Claude 模型全程走 Anthropic Messages，其它供应商走 OpenAI 形）：
-	// 调用面（自研 agent runtime）按模型族选择 SDK，协议错配是调用方 bug ⇒ 显式 400，
-	// ⛔ 不静默跨形状翻译（跨形状的语义损失本可避免 —— 让调用方先纠正用法）。
-	// 判定取主端点（Lookup 结果）的 provider_name；降级链内部换供应商不受此限。
-	if isMsg := mode == modeMessages; isMsg != (ep.ProviderName == "anthropic") {
-		msg := fmt.Sprintf("Claude 模型 %q 只接受 /v1/messages 入口（Anthropic 形）", req.Model)
-		if isMsg {
-			msg = fmt.Sprintf("模型 %q（provider %s）须走 OpenAI 形入口（/v1/chat/completions 或 /v1/responses）；/v1/messages 仅接受 anthropic 模型",
-				req.Model, ep.ProviderName)
-		}
-		s.writeDetail(w, gwerrors.New(core.ErrInvalidRequest, http.StatusBadRequest, "ingress_protocol_mismatch", msg))
+	// 入口与模型族绑定（仅剩 chat 入口这一半）：/v1/chat/completions 不接受 anthropic 模型 ——
+	// Claude 只认 Anthropic Messages 形，跨形状翻译会把 thinking / tool_use 语义压平。
+	// ⚠️ 2026-12-09：另一半（非 anthropic 模型不得进 /v1/messages）已由 native_ingress.go 的
+	// 协议校验接管（ep.Protocol != messages ⇒ 400）。删整段会让 chat+claude 静默变 200。
+	if ep.ProviderName == "anthropic" {
+		s.writeDetail(w, gwerrors.New(core.ErrInvalidRequest, http.StatusBadRequest, "ingress_protocol_mismatch",
+			fmt.Sprintf("模型 %q（provider anthropic）只接受 /v1/messages 入口（Anthropic Messages 形）", req.Model)))
 		return
 	}
 
@@ -880,16 +856,6 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 				break
 			}
 			if len(b) > 0 {
-				// ⭐ R20：Messages 的 usage 帧先扣住（末尾注入费用后再发）。
-				if mode == modeMessages {
-					if bufferHasUsage(b) {
-						heldUsageFrame = b
-						if os.Getenv("FG_R20_DEBUG") != "" {
-							println("R20 debug: held len=", len(b))
-						}
-						continue
-					}
-				}
 				if err := writeStreamBytes(w, b, &headWritten, mode); err != nil {
 					// 客户端写失败 = 断连第三信号（统一 SDD 6.6 要求 1）。
 					h.trigger(reasonClientDisconnect, false)
@@ -947,20 +913,6 @@ func (s *Server) runEndpoint(w http.ResponseWriter, r *http.Request, h *execHand
 		resp.FinishReason = core.FinishUnknown
 		h.setFinalUsage(resp.Usage)
 		if req.Stream && headWritten {
-			// 已提交流才收口 response.failed；未提交（首帧前失败）留给重试 / JSON 错误。
-			// chat 形状按 codec 契约终止流不造终止帧（错误帧无法承载）。
-			if mode == modeResponses {
-				_, _ = encoder.Encode(stream.Frame{Kind: stream.FrameError, Text: detail.Message, Status: detail.Code})
-				if b, err := encoder.Finish(); err == nil {
-					// ⭐ R20：失败收口同样把已产生的费用带出去（客户端至少能记到这一笔）。
-					if c, ok := s.currentCost(h); ok {
-						b = injectCostIntoLastUsage(b, c.CostMicros)
-					}
-					if werr := writeStreamBytes(w, b, &headWritten, mode); werr == nil {
-						h.markWritten()
-					}
-				}
-			}
 		}
 		s.observeExec(ep, req, resp.Usage, "failed")
 		return resp, degs, detail

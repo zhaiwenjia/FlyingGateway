@@ -3,7 +3,9 @@
 
 // Package stream 承载供应商无关的统一帧抽象与流解析核心（统一 SDD 3.7）：
 // 一套流解析核心（SSE / NDJSON）+ 每家一个「帧解码器」（adapter 层）
-// + 两个「帧编码器」（codec/chat、codec/responses，客户端侧）。
+// + 客户端侧帧编码器（codec/chat）。
+// ⚠️ 2026-12-09：codec/responses 与 codec/messages 已随「原生透传」删除 ——
+// Responses / Messages 入口不再由网关编码事件流，而是把上游原文逐字转发。
 package stream
 
 import "github.com/zhaiwenjia/FlyingGateway/internal/core"

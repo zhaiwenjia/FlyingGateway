@@ -1,0 +1,577 @@
+// 日期: 2026-12-09 18:27:27.814
+// 作者: Zhai Wenjia
+
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/zhaiwenjia/FlyingGateway/internal/adapter"
+	"github.com/zhaiwenjia/FlyingGateway/internal/core"
+	"github.com/zhaiwenjia/FlyingGateway/internal/cost"
+	gwerrors "github.com/zhaiwenjia/FlyingGateway/internal/errors"
+	"github.com/zhaiwenjia/FlyingGateway/internal/registry"
+	"github.com/zhaiwenjia/FlyingGateway/internal/routing"
+	"github.com/zhaiwenjia/FlyingGateway/internal/security"
+	"github.com/zhaiwenjia/FlyingGateway/internal/telemetry"
+	"github.com/zhaiwenjia/FlyingGateway/internal/usage"
+)
+
+// 本文件是 **原生入口透传引擎**（Responses / Messages 共用；Gemini 见 gemini_ingress.go）。
+//
+// 口径（老宅 2026-12-09 定界）：模型在请求发出时已确定，NGAS 按模型族直接生成原生请求体；
+// 网关只做薄层 —— 鉴权 → 模型→端点 → 调用方 key→供应商 key → 限流/并发 → usage 计费 →
+// 原样转发。**唯一改写的字段是请求体的 model**（别名 → upstream_model，上游不认识别名）；
+// 其余字段与整段响应逐字保留（用 json.RawMessage 承载值，不重编码标量）。
+//
+// ⚠️ 与 /v1/chat/completions 的区别：chat 入口仍走翻译 IR（adapter + codec），
+// 它是第 2 步要删的最后一条 IR 路径；本引擎不依赖 codec / adapter / core.Request。
+
+// nativeFlavor 描述一个原生入口的协议差异（引擎与协议解耦的唯一接口）。
+type nativeFlavor struct {
+	// protocol 是注册表声明的上游协议（入口只接受该协议的端点）。
+	protocol string
+	// shape 是 usage 归一化的线格式。
+	shape core.APIShape
+	// label 是 span / 日志里的入口名。
+	label string
+	// parse 从入站体抽治理字段（模型别名、是否流式）。
+	parse func(body []byte) (model string, stream bool, err error)
+	// rewrite 把请求体的 model 改写为 upstream_model，其余字段逐字保留。
+	rewrite func(body []byte, upstream string) ([]byte, error)
+	// maxOut 取请求声明的输出上限（0 = 未声明，回落到端点配置）。
+	maxOut func(body []byte) int
+	// urlOf 拼上游地址（base_url 已含版本段，如 /v1）。
+	urlOf func(ep *registry.Endpoint) string
+	// usageOf 从一段 JSON（整段响应或单帧 SSE data）里取 usage 原文；无 ⇒ nil。
+	usageOf func(body []byte) json.RawMessage
+	// errOut 按协议写错误响应（各家的 error 形状不同，⛔ 不混用）。
+	errOut func(w http.ResponseWriter, status int, code, message string)
+}
+
+// handleNativeIngress 是原生入口的统一管线：
+// 过载闸 → 解析 → 注册表 → 协议校验 → 改写 → 取消登记 → 上下文判定 → 治理 → 执行。
+func (s *Server) handleNativeIngress(w http.ResponseWriter, r *http.Request, f nativeFlavor) {
+	startTime := time.Now()
+
+	if s.maxInFlight > 0 {
+		if s.inFlight.Add(1) > s.maxInFlight {
+			s.inFlight.Add(-1)
+			writeRetryAfterWait(w, time.Second, string(core.ErrRateLimit), "overloaded",
+				fmt.Sprintf("网关过载：在途请求已达上限 %d（max-in-flight），请稍后重试", s.maxInFlight),
+				"overloaded")
+			return
+		}
+		defer s.inFlight.Add(-1)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil {
+		f.errOut(w, http.StatusBadRequest, "invalid_request", "读取请求体失败: "+security.Redact(err.Error()))
+		return
+	}
+	if len(body) > maxRequestBodyBytes {
+		f.errOut(w, http.StatusRequestEntityTooLarge, "request_too_large",
+			fmt.Sprintf("请求体超过 %d 字节上限", maxRequestBodyBytes))
+		return
+	}
+
+	model, stream, err := f.parse(body)
+	if err != nil {
+		f.errOut(w, http.StatusBadRequest, "invalid_request", security.Redact(err.Error()))
+		return
+	}
+
+	ep, err := s.curReg().Lookup(model)
+	if err != nil {
+		f.errOut(w, http.StatusNotFound, "model_not_found", security.Redact(err.Error()))
+		return
+	}
+	// 入口协议与模型族绑定：判据取注册表声明（⛔ 不从 base_url 猜）。
+	if ep.Protocol != f.protocol {
+		f.errOut(w, http.StatusBadRequest, "ingress_protocol_mismatch",
+			fmt.Sprintf("模型 %q 的端点协议是 %q，不接受 %s 入口（%s）", model, ep.Protocol, f.label, f.protocol))
+		return
+	}
+
+	upstreamBody, err := f.rewrite(body, ep.UpstreamModel)
+	if err != nil {
+		f.errOut(w, http.StatusBadRequest, "invalid_request", security.Redact(err.Error()))
+		return
+	}
+
+	h, err := s.cancels.register(clientRequestID(r))
+	if err != nil {
+		code := "request_in_flight"
+		if errors.Is(err, errRequestCancelled) {
+			code = "request_cancelled"
+		}
+		f.errOut(w, http.StatusConflict, code, security.Redact(err.Error()))
+		return
+	}
+	caller := callerIdentityOf(r)
+	defer s.cancels.finish(h)
+	h.setExecTarget(ep.ProviderName, ep.UpstreamModel)
+
+	// 上下文判定：估算口径与 /v1/* 同一条（UTF-8 字节数折半向上取整 ⇒ 保守上界）。
+	estInput := (len(body) + 1) / 2
+	outCap := f.maxOut(body)
+	if outCap <= 0 {
+		outCap = ep.MaxOutputTokens
+	}
+	if err := routing.CheckContext(estInput, outCap, ep.ContextWindow); err != nil {
+		w.Header().Set("X-Gateway-Endpoint", ep.Name)
+		f.errOut(w, http.StatusBadRequest, "context_exceeded", security.Redact(err.Error()))
+		return
+	}
+
+	est := int64(estInput + outCap)
+	if !s.checkIngressGovernance(w, r, model, ep, est, nativeGuardText(body)) {
+		return
+	}
+
+	stopWatch := s.watchClient(r, h)
+	defer stopWatch()
+
+	s.runNativeIngress(w, r, h, ep, f, model, upstreamBody, est, stream, caller, startTime)
+}
+
+// nativeGuardText 只读抽取请求文本供护栏校验（两种原生体都把文本放在字符串叶子节点上）。
+// ⚠️ 这里刻意不按协议精确解析：护栏只需要「是否命中正则」，抽宽一点不会漏检，
+// 而按协议精确解析会让两个入口各欠一份解析器（且新增协议时忘记接）。
+func nativeGuardText(body []byte) string {
+	var b strings.Builder
+	collectJSONText(body, &b)
+	return b.String()
+}
+
+// collectJSONText 深度遍历 JSON，把所有字符串值拼起来（只读，不改原体）。
+func collectJSONText(raw json.RawMessage, b *strings.Builder) {
+	if len(raw) == 0 {
+		return
+	}
+	switch raw[0] {
+	case '{':
+		var m map[string]json.RawMessage
+		if json.Unmarshal(raw, &m) != nil {
+			return
+		}
+		for _, v := range m {
+			collectJSONText(v, b)
+		}
+	case '[':
+		var arr []json.RawMessage
+		if json.Unmarshal(raw, &arr) != nil {
+			return
+		}
+		for _, v := range arr {
+			collectJSONText(v, b)
+		}
+	case '"':
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			b.WriteString(s)
+		}
+	}
+}
+
+// runNativeIngress 执行一次上游调用并转发响应（⛔ 不换端点、⛔ 不换模型）。
+func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *execHandle,
+	ep *registry.Endpoint, f nativeFlavor, model string, body []byte, est int64,
+	stream bool, caller string, startTime time.Time) {
+
+	span := s.startNativeSpan(ep, model, f.label, stream)
+	brk := s.breakerFor(ep.Name)
+	if !brk.Allow(time.Now()) {
+		detail := gwerrors.New(core.ErrUpstreamError, http.StatusBadGateway, codeEndpointCooling,
+			fmt.Sprintf("端点 %q 熔断冷却中，本次请求被拒绝（状态见 /admin/health）", ep.Name))
+		s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
+		f.errOut(w, detail.HTTPStatus, detail.Code, detail.Message)
+		return
+	}
+
+	if group := s.limitGroupFor(ep); group != nil {
+		ok, retryAfter, concurrency := group.acquire(est)
+		if !ok {
+			brk.RecordNeutral(time.Now())
+			phase, msg := "rate_limited", fmt.Sprintf("端点 %q 的契约配额超限（预估 %d 归一化 token），请稍后重试", ep.Name, est)
+			if concurrency {
+				phase = "waiting_for_concurrency"
+				msg = fmt.Sprintf("端点 %q 的在途并发已满（concurrency_limit），请稍后重试", ep.Name)
+			}
+			h.setRetryAfterHint(retryAfter)
+			h.setWaitPhase(phase)
+			s.observeNative(ep, model, nil, "failed")
+			writeRetryAfterWait(w, retryAfter, string(core.ErrRateLimit), "rate_limit", msg, phase)
+			return
+		}
+		defer group.release()
+	}
+
+	payload, waitHint, detail := buildUpstreamAuth(s.pools, nativeAuthScheme(f.protocol), ep.CredentialRef, est, s.maxTokenWait)
+	if detail != nil {
+		if waitHint > 0 {
+			h.setRetryAfterHint(waitHint)
+			h.setWaitPhase("rate_limited")
+		}
+		brk.RecordNeutral(time.Now())
+		s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
+		s.writeFinalError(w, h, detail)
+		return
+	}
+	defer payload.release()
+
+	upURL := f.urlOf(ep)
+	if err := security.ValidateEgressURL(upURL, s.allowLoopback); err != nil {
+		detail := gwerrors.New(core.ErrInvalidRequest, http.StatusBadGateway, "egress_denied", security.Redact(err.Error()))
+		brk.RecordNeutral(time.Now())
+		s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
+		s.writeFinalError(w, h, detail)
+		return
+	}
+
+	attemptCtx, cancelAttempt := context.WithTimeout(withUpstreamAuth(h.ctx, payload), secondsToDuration(ep.TimeoutS))
+	defer cancelAttempt()
+
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, upURL, bytes.NewReader(body))
+	if err != nil {
+		detail := gwerrors.New(core.ErrInvalidRequest, http.StatusBadRequest, "request_build_failed", security.Redact(err.Error()))
+		brk.RecordNeutral(time.Now())
+		s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
+		s.writeFinalError(w, h, detail)
+		return
+	}
+	copyForwardHeaders(req.Header, r.Header)
+	req.Header.Set("Content-Type", "application/json")
+	// 流式必须显式声明：不声明时部分上游会按非流式回整包。
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+
+	h.markUpstreamStarted()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		d := gwerrors.FromTransportError(core.ProviderUnknown, err, "")
+		if h.isCancelled() || d.Category == core.ErrCancelled {
+			d = gwerrors.New(core.ErrCancelled, http.StatusBadGateway, "cancelled", "执行已取消")
+			s.finishNative(span, h, ep, model, caller, nil, "cancelled", d, startTime)
+			return
+		}
+		brk.RecordFailure(time.Now())
+		h.markTeardownReason(teardownReasonFor(d))
+		s.finishNative(span, h, ep, model, caller, nil, "failed", d, startTime)
+		s.writeFinalError(w, h, d)
+		return
+	}
+	defer resp.Body.Close()
+
+	if h.isCancelled() {
+		d := gwerrors.New(core.ErrCancelled, http.StatusBadGateway, "cancelled", "执行已取消")
+		s.finishNative(span, h, ep, model, caller, nil, "cancelled", d, startTime)
+		return
+	}
+
+	// 上游非 2xx：状态码与响应体逐字透传，按可归因失败记熔断。
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			brk.RecordFailure(time.Now())
+		} else {
+			brk.RecordNeutral(time.Now())
+		}
+		copyResponseHeaders(w.Header(), resp.Header)
+		w.Header().Set("X-Gateway-Endpoint", ep.Name)
+		w.WriteHeader(resp.StatusCode)
+		h.markWritten()
+		_, _ = w.Write(b)
+		d := gwerrors.FromUpstream(core.ProviderUnknown, resp.StatusCode, b, resp.Header.Get("X-Request-Id"))
+		s.finishNative(span, h, ep, model, caller, nil, "failed", d, startTime)
+		return
+	}
+
+	brk.RecordSuccess(time.Now())
+	copyResponseHeaders(w.Header(), resp.Header)
+	w.Header().Set("X-Gateway-Endpoint", ep.Name)
+
+	if stream || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		s.copyNativeStream(w, h, resp, ep, f)
+		u := h.finalUsage()
+		d := (*core.ErrorDetail)(nil)
+		if h.isCancelled() {
+			d = gwerrors.New(core.ErrCancelled, http.StatusBadGateway, "cancelled", "执行已取消")
+		}
+		s.finishNative(span, h, ep, model, caller, u, nativeResult(h, d), d, startTime)
+		return
+	}
+
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponseBytes+1))
+	if err != nil {
+		d := gwerrors.New(core.ErrUpstreamError, http.StatusBadGateway, "upstream_read_failed", security.Redact(err.Error()))
+		h.markTeardownReason(reasonUpstreamError)
+		s.finishNative(span, h, ep, model, caller, nil, "failed", d, startTime)
+		s.writeFinalError(w, h, d)
+		return
+	}
+	if len(b) > maxUpstreamResponseBytes {
+		d := gwerrors.New(core.ErrUpstreamError, http.StatusBadGateway, "upstream_response_too_large",
+			fmt.Sprintf("上游响应体超过 %d 字节上限", maxUpstreamResponseBytes))
+		s.finishNative(span, h, ep, model, caller, nil, "failed", d, startTime)
+		s.writeFinalError(w, h, d)
+		return
+	}
+	u := s.usageOfBody(ep, f, b)
+	h.setFinalUsage(u)
+	// 费用只走响应头 + 计费日志，不往响应体注入：原生形状里的 usage 字段名各家不同
+	// （Responses 是 usage / Messages 是 usage 但语义不同），注入会破坏「原样转发」。
+	if c, ok := s.nativeCost(h, ep, startTime); ok {
+		w.Header().Set("X-Gateway-Cost-CNY", formatCostYuan(c.CostMicros))
+		w.Header().Set("X-Gateway-Cost-Source", string(c.Source))
+	}
+	w.WriteHeader(http.StatusOK)
+	h.markWritten()
+	_, _ = w.Write(b)
+	s.finishNative(span, h, ep, model, caller, u, "ok", nil, startTime)
+}
+
+// copyNativeStream 流式：边读边写（每行一次 flush），旁路抽最后一帧 usage。
+func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *http.Response,
+	ep *registry.Endpoint, f nativeFlavor) {
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "text/event-stream")
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	h.markWritten()
+	flush(w)
+
+	br := bufio.NewReaderSize(resp.Body, 32<<10)
+	var last *core.Usage
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			if u := s.usageOfBody(ep, f, sseDataPayload(line)); u != nil {
+				last = u
+			}
+			if _, werr := w.Write(line); werr != nil {
+				h.trigger(reasonClientDisconnect, false)
+				return
+			}
+			flush(w)
+			// ⚠️【修复 2026-12-09】必须识别协议终态事件并主动收口。
+			// 现象：上游回完 response.completed / message_stop 后不关流（实测假上游按
+			// 「回放后挂住」模拟），客户端一直等 EOF ⇒ 挂到 attempt 超时（5s）才结束；
+			// 真实上游多数会关流，但「关不关」不是协议承诺，等它就是等运气。
+			// 根因：本函数原先只以 Read 返回错误（EOF）作为收口条件。
+			// 为什么这么修：终态事件是协议自身的结束信号（Responses 的 response.completed /
+			// response.failed / response.incomplete，Messages 的 message_stop）—— 收到即转发完毕；
+			// 靠 defer resp.Body.Close() 关闭上游，不额外造帧。
+			// 不修会怎样：任何「发完终态但保持连接」的上游都会让请求挂到超时，
+			// 表现为「网关偶发 5xx/超时」，而日志里上游其实是成功的。
+			if nativeStreamTerminal(sseDataPayload(line)) {
+				return
+			}
+		}
+		if err != nil {
+			break
+		}
+		if h.isCancelled() {
+			return
+		}
+	}
+	if last != nil {
+		h.setFinalUsage(last)
+	}
+}
+
+// nativeStreamTerminal 判断一帧是否为协议终态事件（收到即表示本条流已结束）。
+// 只认两个协议各自的稳定终态名，未知事件一律按「未结束」处理（协议在演进，忽略比猜稳）。
+func nativeStreamTerminal(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	var ev map[string]json.RawMessage
+	if json.Unmarshal(data, &ev) != nil {
+		return false
+	}
+	var typ string
+	if json.Unmarshal(ev["type"], &typ) != nil {
+		return false
+	}
+	switch typ {
+	case "response.completed", "response.failed", "response.incomplete", "message_stop":
+		return true
+	default:
+		return false
+	}
+}
+
+// sseDataPayload 取 data: 行的负载（非 data 行 ⇒ nil）。
+func sseDataPayload(line []byte) []byte {
+	payload := bytes.TrimSpace(line)
+	rest, ok := bytes.CutPrefix(payload, []byte("data:"))
+	if !ok {
+		return nil
+	}
+	rest = bytes.TrimSpace(rest)
+	if len(rest) == 0 || rest[0] != '{' {
+		return nil
+	}
+	return rest
+}
+
+// finishNative 收口一次透传执行：记用量/费用、指标、span。
+func (s *Server) finishNative(span *telemetry.Span, h *execHandle, ep *registry.Endpoint,
+	model, caller string, u *core.Usage, result string, detail *core.ErrorDetail, start time.Time) {
+	s.recordUpstreamUsage(h, ep, model, caller, u, start)
+	s.observeNative(ep, model, u, result)
+	s.endNativeSpan(span, h, detail)
+}
+
+// nativeCost 取本次调用的费用（唯一取数口：响应头与计费日志同源同值）。
+func (s *Server) nativeCost(h *execHandle, ep *registry.Endpoint, start time.Time) (core.Cost, bool) {
+	u := h.finalUsage()
+	rates := s.curRates()
+	if u == nil || rates == nil {
+		return core.Cost{}, false
+	}
+	return cost.CalculateCost(u, rates.Lookup(ep.UpstreamModel), start), true
+}
+
+// recordUpstreamUsage 记用量与费用（与 finalizeExec 同口径：预算 / scope 预算 / 计费日志）。
+func (s *Server) recordUpstreamUsage(h *execHandle, ep *registry.Endpoint, _ string, caller string, u *core.Usage, start time.Time) {
+	if u == nil {
+		return
+	}
+	if s.budget != nil {
+		s.budget.Record(caller, u.NormalizedTokens())
+	}
+	s.callers.recordUsage(caller, u.NormalizedTokens())
+	if s.curRates() == nil {
+		return
+	}
+	c := cost.CalculateCost(u, s.curRates().Lookup(ep.UpstreamModel), start)
+	s.logger.Info("upstream 执行计费",
+		"client_request_id", h.id,
+		"upstream_model", ep.UpstreamModel,
+		"cost_cny", c.CostCNY,
+		"cost_source", string(c.Source),
+		"usage_estimated", u.Estimated,
+	)
+}
+
+// observeNative 记上游执行指标（与 observeExec 同口径，差别只在请求是原生 body）。
+func (s *Server) observeNative(ep *registry.Endpoint, model string, u *core.Usage, result string) {
+	s.metrics.ObserveRequest(ep.ProviderName, model, result)
+	if u == nil {
+		s.metrics.ObserveUsage(true)
+		return
+	}
+	s.metrics.ObserveTokens("input", u.InputTokens)
+	s.metrics.ObserveTokens("output", u.OutputTokens)
+	s.metrics.ObserveUsage(u.Estimated)
+	s.metrics.ObserveCache(u.CacheReadTokens, u.CacheWriteTokens)
+}
+
+// endNativeSpan 落终态属性并结束 span（成功 / 失败 / 取消三情形，与 /v1/* 同口径）。
+func (s *Server) endNativeSpan(span *telemetry.Span, h *execHandle, detail *core.ErrorDetail) {
+	if span == nil {
+		return
+	}
+	switch {
+	case detail != nil && detail.Category == core.ErrCancelled:
+		s.applyCancelToSpan(span, h)
+		span.SetAttr(telemetry.AttrResponseStatus, telemetry.ResponseCancelled)
+		span.SetAttr(telemetry.AttrFinishReasons, []string{"error"})
+	case detail != nil:
+		s.applyDetailToSpan(span, h, detail)
+	default:
+		span.SetAttr(telemetry.AttrResponseStatus, telemetry.ResponseCompleted)
+		span.SetStatus(telemetry.SpanUnset)
+	}
+	applyUsageToSpan(span, h.finalUsage())
+	s.finishSpan(span, h)
+}
+
+// nativeResult 把收口状态映射成指标标签。
+func nativeResult(h *execHandle, detail *core.ErrorDetail) string {
+	if h.isCancelled() || (detail != nil && detail.Category == core.ErrCancelled) {
+		return "cancelled"
+	}
+	if detail != nil {
+		return "failed"
+	}
+	return "ok"
+}
+
+// startNativeSpan 建本次透传执行的 span（统一 SDD 6.2：一次上游执行一个 CLIENT span）。
+func (s *Server) startNativeSpan(ep *registry.Endpoint, model, label string, stream bool) *telemetry.Span {
+	span := s.tracer.Start(telemetry.OperationChat)
+	span.SetAttr(telemetry.AttrProviderName, ep.ProviderName)
+	span.SetAttr(telemetry.AttrRequestModel, model)
+	span.SetAttr(telemetry.AttrResponseModel, ep.UpstreamModel)
+	span.SetAttr(telemetry.AttrGatewayProvider, ep.ProviderName)
+	span.SetAttr(telemetry.AttrGatewayShape, label)
+	span.SetAttr(telemetry.AttrGatewayDetectConfidence, core.ConfidenceHigh.String())
+	if stream {
+		span.SetAttr(telemetry.AttrRequestStream, true)
+	}
+	return span
+}
+
+// nativeAuthScheme 按协议取上游鉴权形态（Messages 走 x-api-key，其余 Bearer）。
+//
+// ⚠️ Messages 必须同时带 anthropic-version：Anthropic 对该头是**必填**，缺了它上游直接 400。
+// 旧 adapter 用 AuthScheme.ExtraHeaders 携带同一份头；透传层不构造适配器 ⇒ 必须在这里补，
+// 否则「鉴权过了但版本头缺失」会伪装成上游协议错误（2026-12-09 实测该断言直接红）。
+func nativeAuthScheme(protocol string) adapter.AuthScheme {
+	if protocol == registry.ProtocolMessages {
+		return adapter.AuthScheme{
+			HeaderName:   "X-Api-Key",
+			ExtraHeaders: map[string]string{"anthropic-version": "2023-06-01"},
+		}
+	}
+	return adapter.AuthScheme{HeaderName: "Authorization", Prefix: "Bearer "}
+}
+
+// usageFromPath 按路径取嵌套 JSON 字段（如 ["response","usage"]），取不到 ⇒ nil。
+func usageFromPath(body []byte, path ...string) json.RawMessage {
+	raw := json.RawMessage(body)
+	for _, key := range path {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(raw, &m) != nil {
+			return nil
+		}
+		next, ok := m[key]
+		if !ok {
+			return nil
+		}
+		raw = next
+	}
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil
+	}
+	return raw
+}
+
+// usageOfBody 按端点 provider + flavor 线格式归一 usage（provider 参与各家缓存字段口径）。
+func (s *Server) usageOfBody(ep *registry.Endpoint, f nativeFlavor, body []byte) *core.Usage {
+	raw := f.usageOf(body)
+	if len(raw) == 0 {
+		return nil
+	}
+	provider, err := core.ParseProvider(ep.ProviderName)
+	if err != nil {
+		provider = core.ProviderUnknown
+	}
+	return usage.Normalize(provider, f.shape, raw)
+}

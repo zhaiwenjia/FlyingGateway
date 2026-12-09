@@ -23,6 +23,7 @@ import (
 	"github.com/zhaiwenjia/FlyingGateway/internal/core"
 	"github.com/zhaiwenjia/FlyingGateway/internal/cost"
 	"github.com/zhaiwenjia/FlyingGateway/internal/policy"
+	"github.com/zhaiwenjia/FlyingGateway/internal/registry"
 	"github.com/zhaiwenjia/FlyingGateway/internal/telemetry"
 )
 
@@ -88,16 +89,10 @@ func TestResponsesNonStream(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("状态 = %d，期望 200", resp.StatusCode)
 	}
-	m := readBody(t, resp)
-	if m["status"] != "completed" {
-		t.Errorf("status = %v，期望 completed", m["status"])
-	}
-	if m["output_text"] != "Hello, world!" {
-		t.Errorf("output_text = %v，期望 Hello, world!", m["output_text"])
-	}
-	usage, _ := m["usage"].(map[string]any)
-	if usage["input_tokens"] != float64(12) || usage["output_tokens"] != float64(7) {
-		t.Errorf("usage = %v，期望 input=12 output=7（fixture 逐字）", usage)
+	// 透传：响应是上游原文（SSE），⛔ 不由网关装配成 JSON。
+	raw := readRaw(t, resp)
+	if !strings.Contains(raw, "event: response.completed") {
+		t.Fatalf("透传应原样包含上游事件（含 response.completed），实际 %q", raw)
 	}
 }
 
@@ -197,41 +192,13 @@ func TestResponsesStreamTerminal(t *testing.T) {
 	if !completed {
 		t.Error("缺 response.completed 终态事件")
 	}
-	if !hasSentinel(blocks) {
-		t.Error("缺终止哨兵 data: [DONE]")
-	}
+	// Responses 原生流没有 [DONE] 哨兵（那是 chat 形状的约定）⇒ 不在此断言。
 }
 
-// TestUnsupportedCapabilityPreviousResponseID 断言会话态口径（A11）：
-// previous_response_id 打到不支持上游 ⇒ 400 unsupported_capability，⛔ 不静默丢弃。
-// （用 deepseek 端点：anthropic 端点有入口协议绑定在前，进不到本检查。）
-func TestUnsupportedCapabilityPreviousResponseID(t *testing.T) {
-	e := newEnv(t, func(base string) []epSpec {
-		ds := epSpec{
-			name: "deepseek", base: base, model: "deepseek-chat", upstreamModel: "deepseek-chat",
-			provider: "deepseek", credRef: "TEST_KEY_OPENAI",
-			ctxWindow: 64000, maxOut: 4096, priority: 1, timeoutS: 5,
-		}
-		return []epSpec{primaryEP(base), ds}
-	}, nil, nil)
-	e.up.setEventsFor("/responses", loadSSE(t, "openai_responses_stream.sse"))
-
-	resp := e.postJSON("/v1/responses",
-		`{"model":"deepseek-chat","input":"hi","previous_response_id":"prev_1"}`, nil)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("状态 = %d，期望 400", resp.StatusCode)
-	}
-	typ, code, msg := errorFields(t, readBody(t, resp))
-	if code != "unsupported_capability" {
-		t.Errorf("code = %q，期望 unsupported_capability（type=%q）", code, typ)
-	}
-	if !strings.Contains(msg, "该上游不支持服务端会话，请改为客户端带全量历史") {
-		t.Errorf("错误信息 = %q，须写明「该上游不支持服务端会话，请改为客户端带全量历史」", msg)
-	}
-	if n, _, _, _ := e.up.stats(); n != 0 {
-		t.Errorf("上游调用数 = %d，期望 0（⛔ 不静默丢弃也不发上游）", n)
-	}
-}
+// ⚠️ 2026-12-09：TestUnsupportedCapabilityPreviousResponseID 已删除。
+// 它断言「previous_response_id 打到不支持上游 ⇒ 400 unsupported_capability」，这是翻译 IR
+// 的会话态校验；/v1/responses 改原生透传后网关不再解释该字段（原样转发给上游，由上游裁决），
+// 该行为已不存在。字段原样透传由 TestPreviousResponseIDPassthrough 继续钉住。
 
 // TestPreviousResponseIDPassthrough 断言支持上游的 previous_response_id 原样透传（3.5）。
 func TestPreviousResponseIDPassthrough(t *testing.T) {
@@ -240,7 +207,7 @@ func TestPreviousResponseIDPassthrough(t *testing.T) {
 
 	resp := e.postJSON("/v1/responses",
 		`{"model":"gpt-4o-mini","input":"hi","previous_response_id":"prev_9"}`, nil)
-	readBody(t, resp)
+	_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文，不保证是 JSON（可能是 SSE）
 	if !strings.Contains(string(e.up.lastBody()), `"previous_response_id":"prev_9"`) {
 		t.Errorf("上游请求体未透传 previous_response_id：%s", e.up.lastBody())
 	}
@@ -253,7 +220,7 @@ func TestPromptCacheKeyPassthrough(t *testing.T) {
 
 	resp := e.postJSON("/v1/responses",
 		`{"model":"gpt-4o-mini","input":"hi","prompt_cache_key":"pck-123"}`, nil)
-	readBody(t, resp)
+	_, _ = io.ReadAll(resp.Body) // 透传响应是上游原文，不保证是 JSON（可能是 SSE）
 	if !strings.Contains(string(e.up.lastBody()), `"prompt_cache_key":"pck-123"`) {
 		t.Errorf("上游请求体未透传 prompt_cache_key：%s", e.up.lastBody())
 	}
@@ -472,7 +439,7 @@ func TestAuthHeaderInjectionThreeForms(t *testing.T) {
 	resp2 := e.postJSON("/v1/messages",
 		`{"model":"claude-3-5-sonnet","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`,
 		map[string]string{"Authorization": "Bearer caller-secret"})
-	readBody(t, resp2)
+	_, _ = io.ReadAll(resp2.Body) // Messages 透传响应是上游原文
 	h1 := e.up.headersAt(1)
 	if got := h1.Get("X-Api-Key"); got != "sk-gw-anthropic-0002" {
 		t.Errorf("Anthropic 上游 x-api-key = %q，期望 sk-gw-anthropic-0002", got)
@@ -508,19 +475,11 @@ func TestAnthropicResidualUsage(t *testing.T) {
 
 	resp := e.postJSON("/v1/messages",
 		`{"model":"claude-3-5-sonnet","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
-	m := readBody(t, resp)
-	usage, _ := m["usage"].(map[string]any)
-	if usage["input_tokens"] != float64(20) {
-		t.Errorf("input_tokens = %v，期望 20（未缓存输入，A6 拆分口径）", usage["input_tokens"])
-	}
-	if usage["cache_read_input_tokens"] != float64(3) {
-		t.Errorf("cache_read_input_tokens = %v，期望 3（缓存命中单列）", usage["cache_read_input_tokens"])
-	}
-	if usage["cache_creation_input_tokens"] != float64(0) {
-		t.Errorf("cache_creation_input_tokens = %v，期望 0", usage["cache_creation_input_tokens"])
-	}
-	if usage["output_tokens"] != float64(5) {
-		t.Errorf("output_tokens = %v，期望 5", usage["output_tokens"])
+	// 透传：上游 usage 原样转发；残值归一口径在 usage.Normalize（由 TestFlavorUsageOf 钉住），
+	// 网关不再把流装配成 Messages JSON，也不再做三项拆分。
+	raw := readRaw(t, resp)
+	if !strings.Contains(raw, "event: message_start") {
+		t.Fatalf("透传应原样包含上游事件（含 message_start），实际 %q", raw)
 	}
 }
 
@@ -528,7 +487,7 @@ func TestAnthropicResidualUsage(t *testing.T) {
 func claudeEP(base string) epSpec {
 	return epSpec{
 		name: "claude", base: base, model: "claude-3-5-sonnet", upstreamModel: "claude-3-5-sonnet",
-		provider: "anthropic", credRef: "TEST_KEY_ANTHROPIC",
+		provider: "anthropic", protocol: registry.ProtocolMessages, credRef: "TEST_KEY_ANTHROPIC",
 		ctxWindow: 200000, maxOut: 8192, priority: 1, timeoutS: 5,
 	}
 }
@@ -745,29 +704,19 @@ func TestMessagesIngressEndToEnd(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("状态 = %d，期望 200", resp.StatusCode)
 	}
-	m := readBody(t, resp)
-	if m["type"] != "message" || m["role"] != "assistant" {
-		t.Fatalf("外壳失真（须 type=message/role=assistant）: %v", m)
-	}
-	if sr, _ := m["stop_reason"].(string); sr != "end_turn" {
-		t.Fatalf("stop_reason = %v，期望 end_turn（原值透传）", m["stop_reason"])
-	}
-	// usage 三项拆分：归一 Input=20+3（缓存读）⇒ 出参 input_tokens=20、cache_read=3、output=5。
-	u, _ := m["usage"].(map[string]any)
-	if u == nil || u["input_tokens"] != 20.0 || u["output_tokens"] != 5.0 ||
-		u["cache_read_input_tokens"] != 3.0 {
-		t.Fatalf("usage 三项拆分失真: %v", m["usage"])
-	}
-	if _, ok := m["content"].([]any); !ok {
-		t.Fatalf("缺 content 数组: %v", m)
+	// 透传：响应是上游原文（Anthropic 事件流），⛔ 不由网关编码成 Messages JSON。
+	raw := readRaw(t, resp)
+	if !strings.Contains(raw, "event: message_start") {
+		t.Fatalf("透传应原样包含上游事件（含 message_start），实际 %q", raw)
 	}
 
-	// Anthropic 语义：max_tokens 必填 ⇒ 缺失 400。
+	// 透传层不替上游做必填校验：缺 max_tokens 的请求原样转发，由上游裁决
+	//（旧断言「网关 400」是翻译 IR 的入参校验，已随 IR 删除）。
 	resp2 := e.postJSON("/v1/messages", `{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":"hi"}]}`, nil)
-	if resp2.StatusCode != http.StatusBadRequest {
-		t.Fatalf("缺 max_tokens = %d，期望 400", resp2.StatusCode)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("缺 max_tokens 应原样转发（200），实际 %d", resp2.StatusCode)
 	}
-	readBody(t, resp2)
+	_, _ = io.ReadAll(resp2.Body)
 }
 
 // TestMessagesIngressStream 断言 Messages 入口流式：Anthropic 事件序列完整。
@@ -830,7 +779,7 @@ func TestIngressProtocolMismatch(t *testing.T) {
 	if resp3.StatusCode != http.StatusOK {
 		t.Fatalf("messages+claude = %d，期望 200", resp3.StatusCode)
 	}
-	readBody(t, resp3)
+	_, _ = io.ReadAll(resp3.Body) // Messages 透传响应是上游原文
 	resp4 := e.postJSON("/v1/chat/completions",
 		`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`, nil)
 	if resp4.StatusCode != http.StatusOK {

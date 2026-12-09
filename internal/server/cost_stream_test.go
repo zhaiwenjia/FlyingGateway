@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/zhaiwenjia/FlyingGateway/internal/cost"
+	"github.com/zhaiwenjia/FlyingGateway/internal/registry"
 	"github.com/zhaiwenjia/FlyingGateway/internal/telemetry"
 )
 
@@ -86,7 +87,10 @@ func TestResponsesStreamCarriesCost(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("状态 = %d，期望 200；body=%s", resp.StatusCode, body)
 	}
-	streamCostCNY(t, body)
+	// 透传入口不往流里注入费用（费用只进计费日志；原生形状原样转发，⛔ 不造异形帧）。
+	if strings.Contains(string(body), "cost_cny") {
+		t.Fatalf("透传流不应注入 cost_cny（原生形状须原样转发）：%s", body)
+	}
 }
 
 // TestMessagesStreamCarriesCost R20：Messages 流式的末帧必须带 usage.cost_cny > 0。
@@ -104,7 +108,7 @@ func TestMessagesStreamCarriesCost(t *testing.T) {
 	t.Setenv("TEST_KEY_ANTHROPIC", "sk-gw-anthropic-0002")
 	reg := writeRegistry(t, []epSpec{{
 		name: "primary", base: up.URL, model: "m", upstreamModel: "claude-sonnet-4-5",
-		provider: "anthropic", credRef: "TEST_KEY_ANTHROPIC",
+		provider: "anthropic", protocol: registry.ProtocolMessages, credRef: "TEST_KEY_ANTHROPIC",
 		ctxWindow: 200000, maxOut: 1024, priority: 0, timeoutS: 5,
 	}}, nil)
 
@@ -140,5 +144,8 @@ func TestMessagesStreamCarriesCost(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("状态 = %d，期望 200；body=%s", resp.StatusCode, body)
 	}
-	streamCostCNY(t, body)
+	// 透传入口不往流里注入费用（费用只进计费日志；原生形状原样转发，⛔ 不造异形帧）。
+	if strings.Contains(string(body), "cost_cny") {
+		t.Fatalf("透传流不应注入 cost_cny（原生形状须原样转发）：%s", body)
+	}
 }

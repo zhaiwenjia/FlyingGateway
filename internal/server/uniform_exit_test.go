@@ -12,8 +12,6 @@ import (
 
 	"github.com/zhaiwenjia/FlyingGateway/internal/adapter"
 	"github.com/zhaiwenjia/FlyingGateway/internal/codec/chat"
-	"github.com/zhaiwenjia/FlyingGateway/internal/codec/messages"
-	"github.com/zhaiwenjia/FlyingGateway/internal/codec/responses"
 	"github.com/zhaiwenjia/FlyingGateway/internal/core"
 )
 
@@ -55,7 +53,8 @@ func TestExitFormatUniformAcrossProviders(t *testing.T) {
 		"cached_prompt_text_tokens", "chunk_include_usage",
 	}
 
-	type exitKeySet struct{ chatKeys, respKeys, msgKeys, usageChatKeys, usageRespKeys, reasonKeys map[string]bool }
+	// exitKeySet 只剩 chat 出口（Responses / Messages 出口编码器已随 codec 删除）。
+	type exitKeySet struct{ chatKeys, usageChatKeys map[string]bool }
 	var ref *exitKeySet
 	var refName string
 
@@ -78,16 +77,9 @@ func TestExitFormatUniformAcrossProviders(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s chat.EncodeResponse 报错: %v", p.name, err)
 		}
-		respOut, err := responses.EncodeResponse(resp)
-		if err != nil {
-			t.Fatalf("%s responses.EncodeResponse 报错: %v", p.name, err)
-		}
-		msgOut, err := messages.EncodeResponse(resp)
-		if err != nil {
-			t.Fatalf("%s messages.EncodeResponse 报错: %v", p.name, err)
-		}
-		// ④ 私有字段零泄漏（三出口任一出现即红）。
-		for _, out := range [][]byte{chatOut, respOut, msgOut} {
+		// ④ 私有字段零泄漏（⚠️ 2026-12-09：Responses / Messages 已改原生透传、出口编码器删除，
+		// 只剩 chat 出口可编码 ⇒ 本项只对 chat 断言）。
+		for _, out := range [][]byte{chatOut} {
 			s := string(out)
 			for _, f := range forbidden {
 				if strings.Contains(s, f) {
@@ -95,20 +87,13 @@ func TestExitFormatUniformAcrossProviders(t *testing.T) {
 				}
 			}
 		}
-		var cj, rj, mj map[string]any
-		for _, e := range []struct {
-			b []byte
-			m *map[string]any
-		}{{chatOut, &cj}, {respOut, &rj}, {msgOut, &mj}} {
-			if err := json.Unmarshal(e.b, e.m); err != nil {
-				t.Fatalf("%s 出口 JSON 解析失败: %v", p.name, err)
-			}
+		var cj map[string]any
+		if err := json.Unmarshal(chatOut, &cj); err != nil {
+			t.Fatalf("%s chat 出口 JSON 解析失败: %v", p.name, err)
 		}
 		ks := &exitKeySet{
-			chatKeys: keySet(cj), respKeys: keySet(rj), msgKeys: keySet(mj),
+			chatKeys:      keySet(cj),
 			usageChatKeys: keySet(nested(t, cj, "usage", p.name)),
-			usageRespKeys: keySet(nested(t, rj, "usage", p.name)),
-			reasonKeys:    itemKeyShape(t, rj, "reasoning", p.name),
 		}
 		// ③ usage 值对账：出口 usage 与原始样本 usage 逐字一致（chat 形名 prompt/completion、
 		// responses 形名 input/output，映射规则供应商无关）。
@@ -118,11 +103,6 @@ func TestExitFormatUniformAcrossProviders(t *testing.T) {
 		if num(cu["prompt_tokens"]) != wantIn || num(cu["completion_tokens"]) != wantOut || num(cu["total_tokens"]) != wantTotal {
 			t.Fatalf("%s chat 出口 usage = prompt %v / completion %v / total %v，样本逐字 %v/%v/%v",
 				p.name, num(cu["prompt_tokens"]), num(cu["completion_tokens"]), num(cu["total_tokens"]), wantIn, wantOut, wantTotal)
-		}
-		ru := nested(t, rj, "usage", p.name)
-		if num(ru["input_tokens"]) != wantIn || num(ru["output_tokens"]) != wantOut || num(ru["total_tokens"]) != wantTotal {
-			t.Fatalf("%s responses 出口 usage = input %v / output %v / total %v，样本逐字 %v/%v/%v",
-				p.name, num(ru["input_tokens"]), num(ru["output_tokens"]), num(ru["total_tokens"]), wantIn, wantOut, wantTotal)
 		}
 		// ①② 跨供应商键集一致性（顶层 + reasoning item 键形 + usage 键集）。
 		// ⚠️ x_gateway 是 omitempty 降级槽（内容驱动：reasoning 带 encrypted_content 时 chat 出口
@@ -136,12 +116,7 @@ func TestExitFormatUniformAcrossProviders(t *testing.T) {
 				want map[string]bool
 			}{
 				{"chat 出口顶层键集", stripKeys(ks.chatKeys, "x_gateway"), stripKeys(ref.chatKeys, "x_gateway")},
-				{"responses 出口顶层键集", stripKeys(ks.respKeys, "x_gateway"), stripKeys(ref.respKeys, "x_gateway")},
-				{"messages 出口顶层键集", stripKeys(ks.msgKeys, "x_gateway"), stripKeys(ref.msgKeys, "x_gateway")},
 				{"chat 出口 usage 键集", ks.usageChatKeys, ref.usageChatKeys},
-				{"responses 出口 usage 键集", ks.usageRespKeys, ref.usageRespKeys},
-				{"reasoning item 键形（剥内容驱动键）", stripKeys(ks.reasonKeys, "content", "encrypted_content", "summary", "status"),
-					stripKeys(ref.reasonKeys, "content", "encrypted_content", "summary", "status")},
 			} {
 				if !sameKeys(cmp.got, cmp.want) {
 					t.Fatalf("%s 的%s = %v，与 %s 的 %v 不一致（⛔ 出口格式必须与供应商无关）",
@@ -149,23 +124,10 @@ func TestExitFormatUniformAcrossProviders(t *testing.T) {
 				}
 			}
 		}
-		// ② reasoning item 忠实性：基准键必在；内容驱动键（content / encrypted_content）的
-		// 出现 ⇔ 源样本有值（供应商无关的映射规则，⛔ 不得随供应商增删）。
-		if !ks.reasonKeys["type"] || !ks.reasonKeys["id"] {
-			t.Fatalf("%s reasoning item 缺基准键 type/id：%v", p.name, sortedKeys(ks.reasonKeys))
-		}
-		rawRS := rawReasoningItem(t, body, p.name)
-		if has, want := ks.reasonKeys["content"], rawNonEmpty(rawRS["content"]); has != want {
-			t.Fatalf("%s reasoning item content 出现性 = %v，期望 ⇔ 源样本有值 %v", p.name, has, want)
-		}
-		if has, want := ks.reasonKeys["encrypted_content"], rawNonEmpty(rawRS["encrypted_content"]); has != want {
-			t.Fatalf("%s reasoning item encrypted_content 出现性 = %v，期望 ⇔ 源样本有值 %v", p.name, has, want)
-		}
-
 		// x_gateway 出现性 ⇔ 内容驱动（样本 reasoning 含 encrypted_content ⇒ chat 出口丢签名须标记），
 		// ⛔ 不得随供应商而变；出现时形状须为 x_gateway.degradations[]（field/reason/detail）。
 		hasEnc := rawNonEmpty(rawReasoningItem(t, body, p.name)["encrypted_content"])
-		for exitName, out := range map[string][]byte{"chat": chatOut, "responses": respOut, "messages": msgOut} {
+		for exitName, out := range map[string][]byte{"chat": chatOut} {
 			var m map[string]any
 			_ = json.Unmarshal(out, &m)
 			_, hasXG := m["x_gateway"]

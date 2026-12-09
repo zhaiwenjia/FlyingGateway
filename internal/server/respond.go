@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/zhaiwenjia/FlyingGateway/internal/codec/chat"
-	"github.com/zhaiwenjia/FlyingGateway/internal/codec/messages"
-	"github.com/zhaiwenjia/FlyingGateway/internal/codec/responses"
 	"github.com/zhaiwenjia/FlyingGateway/internal/core"
 	"github.com/zhaiwenjia/FlyingGateway/internal/cost"
 	"github.com/zhaiwenjia/FlyingGateway/internal/security"
@@ -31,15 +29,8 @@ type clientEncoder interface {
 }
 
 // newClientEncoder 按入站模式选客户端帧编码器。
-func newClientEncoder(mode inboundMode, model string) clientEncoder {
-	switch mode {
-	case modeResponses:
-		return responses.NewEventEncoder(model)
-	case modeMessages:
-		return messages.NewEventEncoder(model)
-	default:
-		return chat.NewChunkEncoder(model)
-	}
+func newClientEncoder(_ inboundMode, model string) clientEncoder {
+	return chat.NewChunkEncoder(model)
 }
 
 // reasoningBlock 是一个 thinking 块的流式累积（正文增量 + 块签名）。
@@ -231,14 +222,7 @@ func (s *Server) writeOutcome(w http.ResponseWriter, r *http.Request, h *execHan
 		body []byte
 		err  error
 	)
-	switch mode {
-	case modeResponses:
-		body, err = responses.EncodeResponse(resp)
-	case modeMessages:
-		body, err = messages.EncodeResponse(resp)
-	default:
-		body, err = chat.EncodeResponse(resp)
-	}
+	body, err = chat.EncodeResponse(resp)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, string(core.ErrUpstreamError), "encode_failed", security.Redact(err.Error()))
 		return
@@ -303,10 +287,7 @@ func (s *Server) writeDetail(w http.ResponseWriter, detail *core.ErrorDetail) {
 }
 
 // responseID 生成响应 id（chat / responses 两模式前缀区分）。
-func responseID(mode inboundMode, clientID string) string {
-	if mode == modeResponses {
-		return "resp-" + clientID
-	}
+func responseID(_ inboundMode, clientID string) string {
 	return "chatcmpl-" + clientID
 }
 

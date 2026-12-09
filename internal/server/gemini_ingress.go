@@ -17,7 +17,6 @@ import (
 
 	"github.com/zhaiwenjia/FlyingGateway/internal/adapter"
 	"github.com/zhaiwenjia/FlyingGateway/internal/core"
-	"github.com/zhaiwenjia/FlyingGateway/internal/cost"
 	gwerrors "github.com/zhaiwenjia/FlyingGateway/internal/errors"
 	"github.com/zhaiwenjia/FlyingGateway/internal/registry"
 	"github.com/zhaiwenjia/FlyingGateway/internal/routing"
@@ -185,7 +184,7 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 	if !brk.Allow(time.Now()) {
 		detail := gwerrors.New(core.ErrUpstreamError, http.StatusBadGateway, codeEndpointCooling,
 			fmt.Sprintf("端点 %q 熔断冷却中，本次请求被拒绝（状态见 /admin/health）", ep.Name))
-		s.finishGemini(span, h, ep, model, caller, nil, "failed", detail, startTime)
+		s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
 		s.writeFinalError(w, h, detail)
 		return
 	}
@@ -202,7 +201,7 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 			}
 			h.setRetryAfterHint(retryAfter)
 			h.setWaitPhase(phase)
-			s.observeGemini(ep, model, nil, "failed")
+			s.observeNative(ep, model, nil, "failed")
 			writeRetryAfterWait(w, retryAfter, string(core.ErrRateLimit), "rate_limit", msg, phase)
 			return
 		}
@@ -217,7 +216,7 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 			h.setWaitPhase("rate_limited")
 		}
 		brk.RecordNeutral(time.Now())
-		s.finishGemini(span, h, ep, model, caller, nil, "failed", detail, startTime)
+		s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
 		s.writeFinalError(w, h, detail)
 		return
 	}
@@ -227,7 +226,7 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 	if err := security.ValidateEgressURL(upURL, s.allowLoopback); err != nil {
 		detail := gwerrors.New(core.ErrInvalidRequest, http.StatusBadGateway, "egress_denied", security.Redact(err.Error()))
 		brk.RecordNeutral(time.Now())
-		s.finishGemini(span, h, ep, model, caller, nil, "failed", detail, startTime)
+		s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
 		s.writeFinalError(w, h, detail)
 		return
 	}
@@ -239,7 +238,7 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 	if err != nil {
 		detail := gwerrors.New(core.ErrInvalidRequest, http.StatusBadRequest, "request_build_failed", security.Redact(err.Error()))
 		brk.RecordNeutral(time.Now())
-		s.finishGemini(span, h, ep, model, caller, nil, "failed", detail, startTime)
+		s.finishNative(span, h, ep, model, caller, nil, "failed", detail, startTime)
 		s.writeFinalError(w, h, detail)
 		return
 	}
@@ -253,12 +252,12 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 		d := gwerrors.FromTransportError(core.ProviderGemini, err, "")
 		if h.isCancelled() || d.Category == core.ErrCancelled {
 			d = gwerrors.New(core.ErrCancelled, http.StatusBadGateway, "cancelled", "执行已取消")
-			s.finishGemini(span, h, ep, model, caller, nil, "cancelled", d, startTime)
+			s.finishNative(span, h, ep, model, caller, nil, "cancelled", d, startTime)
 			return
 		}
 		brk.RecordFailure(time.Now())
 		h.markTeardownReason(teardownReasonFor(d))
-		s.finishGemini(span, h, ep, model, caller, nil, "failed", d, startTime)
+		s.finishNative(span, h, ep, model, caller, nil, "failed", d, startTime)
 		s.writeFinalError(w, h, d)
 		return
 	}
@@ -266,7 +265,7 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 
 	if h.isCancelled() {
 		d := gwerrors.New(core.ErrCancelled, http.StatusBadGateway, "cancelled", "执行已取消")
-		s.finishGemini(span, h, ep, model, caller, nil, "cancelled", d, startTime)
+		s.finishNative(span, h, ep, model, caller, nil, "cancelled", d, startTime)
 		return
 	}
 
@@ -285,7 +284,7 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 		h.markWritten()
 		_, _ = w.Write(b)
 		d := gwerrors.FromUpstream(core.ProviderGemini, resp.StatusCode, b, resp.Header.Get("X-Request-Id"))
-		s.finishGemini(span, h, ep, model, caller, nil, "failed", d, startTime)
+		s.finishNative(span, h, ep, model, caller, nil, "failed", d, startTime)
 		return
 	}
 
@@ -300,7 +299,7 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 		if h.isCancelled() {
 			d = gwerrors.New(core.ErrCancelled, http.StatusBadGateway, "cancelled", "执行已取消")
 		}
-		s.finishGemini(span, h, ep, model, caller, u, geminiResult(h, d), d, startTime)
+		s.finishNative(span, h, ep, model, caller, u, nativeResult(h, d), d, startTime)
 		return
 	}
 
@@ -308,14 +307,14 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 	if err != nil {
 		d := gwerrors.New(core.ErrUpstreamError, http.StatusBadGateway, "upstream_read_failed", security.Redact(err.Error()))
 		h.markTeardownReason(reasonUpstreamError)
-		s.finishGemini(span, h, ep, model, caller, nil, "failed", d, startTime)
+		s.finishNative(span, h, ep, model, caller, nil, "failed", d, startTime)
 		s.writeFinalError(w, h, d)
 		return
 	}
 	if len(b) > maxUpstreamResponseBytes {
 		d := gwerrors.New(core.ErrUpstreamError, http.StatusBadGateway, "upstream_response_too_large",
 			fmt.Sprintf("上游响应体超过 %d 字节上限", maxUpstreamResponseBytes))
-		s.finishGemini(span, h, ep, model, caller, nil, "failed", d, startTime)
+		s.finishNative(span, h, ep, model, caller, nil, "failed", d, startTime)
 		s.writeFinalError(w, h, d)
 		return
 	}
@@ -323,33 +322,14 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 	h.setFinalUsage(u)
 	// 费用只走 X-Gateway-Cost-CNY + 计费日志，不往响应体注入：Gemini 原生形状里 usage 叫
 	// usageMetadata，硬塞顶层 usage 会破坏「原样转发」。
-	if c, ok := s.geminiCost(h, ep, startTime); ok {
+	if c, ok := s.nativeCost(h, ep, startTime); ok {
 		w.Header().Set("X-Gateway-Cost-CNY", formatCostYuan(c.CostMicros))
 		w.Header().Set("X-Gateway-Cost-Source", string(c.Source))
 	}
 	w.WriteHeader(http.StatusOK)
 	h.markWritten()
 	_, _ = w.Write(b)
-	s.finishGemini(span, h, ep, model, caller, u, "ok", nil, startTime)
-}
-
-// finishGemini 收口一次透传执行：记用量/费用、指标、span（成功 / 失败 / 取消三情形）。
-func (s *Server) finishGemini(span *telemetry.Span, h *execHandle, ep *registry.Endpoint,
-	model, caller string, u *core.Usage, result string, detail *core.ErrorDetail, start time.Time) {
-	s.recordGeminiUsage(h, ep, model, caller, u, start)
-	s.observeGemini(ep, model, u, result)
-	s.endGeminiSpan(span, h, detail)
-}
-
-// geminiResult 把收口状态映射成指标标签。
-func geminiResult(h *execHandle, detail *core.ErrorDetail) string {
-	if h.isCancelled() || (detail != nil && detail.Category == core.ErrCancelled) {
-		return "cancelled"
-	}
-	if detail != nil {
-		return "failed"
-	}
-	return "ok"
+	s.finishNative(span, h, ep, model, caller, u, "ok", nil, startTime)
 }
 
 // copyGeminiStream 流式：边读边写（每行一次 flush），并顺带抽最后一帧的 usageMetadata。
@@ -598,51 +578,6 @@ func (s *Server) checkIngressGovernance(w http.ResponseWriter, r *http.Request, 
 	return true
 }
 
-// geminiCost 取本次调用的费用（唯一取数口：响应头与计费日志同源同值）。
-func (s *Server) geminiCost(h *execHandle, ep *registry.Endpoint, start time.Time) (core.Cost, bool) {
-	u := h.finalUsage()
-	rates := s.curRates()
-	if u == nil || rates == nil {
-		return core.Cost{}, false
-	}
-	return cost.CalculateCost(u, rates.Lookup(ep.UpstreamModel), start), true
-}
-
-// recordGeminiUsage 记用量与费用（与 finalizeExec 同口径：预算 / scope 预算 / 计费日志）。
-func (s *Server) recordGeminiUsage(h *execHandle, ep *registry.Endpoint, _ string, caller string, u *core.Usage, start time.Time) {
-	if u == nil {
-		return
-	}
-	if s.budget != nil {
-		s.budget.Record(caller, u.NormalizedTokens())
-	}
-	s.callers.recordUsage(caller, u.NormalizedTokens())
-	if s.curRates() == nil {
-		return
-	}
-	c := cost.CalculateCost(u, s.curRates().Lookup(ep.UpstreamModel), start)
-	s.logger.Info("upstream 执行计费",
-		"client_request_id", h.id,
-		"upstream_model", ep.UpstreamModel,
-		"cost_cny", c.CostCNY,
-		"cost_source", string(c.Source),
-		"usage_estimated", u.Estimated,
-	)
-}
-
-// observeGemini 记上游执行指标（与 observeExec 同口径，差别只在请求是原生 body）。
-func (s *Server) observeGemini(ep *registry.Endpoint, model string, u *core.Usage, result string) {
-	s.metrics.ObserveRequest(ep.ProviderName, model, result)
-	if u == nil {
-		s.metrics.ObserveUsage(true)
-		return
-	}
-	s.metrics.ObserveTokens("input", u.InputTokens)
-	s.metrics.ObserveTokens("output", u.OutputTokens)
-	s.metrics.ObserveUsage(u.Estimated)
-	s.metrics.ObserveCache(u.CacheReadTokens, u.CacheWriteTokens)
-}
-
 // startGeminiSpan 建本次透传执行的 span（统一 SDD 6.2：一次上游执行一个 CLIENT span）。
 func (s *Server) startGeminiSpan(ep *registry.Endpoint, model, method string) *telemetry.Span {
 	span := s.tracer.Start(telemetry.OperationChat)
@@ -656,26 +591,6 @@ func (s *Server) startGeminiSpan(ep *registry.Endpoint, model, method string) *t
 		span.SetAttr(telemetry.AttrRequestStream, true)
 	}
 	return span
-}
-
-// endGeminiSpan 落终态属性并结束 span（成功 / 失败 / 取消三情形，与 /v1/* 同口径）。
-func (s *Server) endGeminiSpan(span *telemetry.Span, h *execHandle, detail *core.ErrorDetail) {
-	if span == nil {
-		return
-	}
-	switch {
-	case detail != nil && detail.Category == core.ErrCancelled:
-		s.applyCancelToSpan(span, h)
-		span.SetAttr(telemetry.AttrResponseStatus, telemetry.ResponseCancelled)
-		span.SetAttr(telemetry.AttrFinishReasons, []string{"error"})
-	case detail != nil:
-		s.applyDetailToSpan(span, h, detail)
-	default:
-		span.SetAttr(telemetry.AttrResponseStatus, telemetry.ResponseCompleted)
-		span.SetStatus(telemetry.SpanUnset)
-	}
-	applyUsageToSpan(span, h.finalUsage())
-	s.finishSpan(span, h)
 }
 
 // writeGeminiError 写 Gemini 原生错误形状：{"error":{"code":<http>,"message":...,"status":<gRPC 名>}}。

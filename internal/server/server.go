@@ -334,8 +334,9 @@ func New(opts Options) (*Server, error) {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.callers.wrap(s.handleChatCompletions))
-	mux.HandleFunc("POST /v1/responses", s.callers.wrap(s.handleResponses))
-	mux.HandleFunc("POST /v1/messages", s.callers.wrap(s.handleMessages))
+	// Responses / Messages 原生透传（不经翻译 IR）：只改请求体的 model，其余逐字转发。
+	mux.HandleFunc("POST /v1/responses", s.callers.wrap(s.handleResponsesIngress))
+	mux.HandleFunc("POST /v1/messages", s.callers.wrap(s.handleMessagesIngress))
 	// Gemini 原生入口（透传，不经翻译 IR）：路径由 google-genai 固定为
 	// /v1beta/models/{model}:generateContent（或 :streamGenerateContent?alt=sse）。
 	// 见 gemini_ingress.go 的路径契约说明。
