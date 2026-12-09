@@ -462,3 +462,50 @@ func TestCancelGracePeriodDeferred(t *testing.T) {
 		}
 	})
 }
+
+// TestFrameForwardAttributionUsesPreWriteSnapshot 钉住「一帧的归属由发起写时的状态
+// 决定」，不靠调度概率。
+//
+// 现象（修复前）：TestCancelGracePeriodDeferred 偶发（实测 -count=20 里 4 次）报
+// 「窗口内 tokens_after_cancel = 1，期望 0」，而同一次快照的 FramesForwarded /
+// FramesRead 都正常 —— 那一帧是检测前发出的，却被归成了检测后转发。
+// 根因：判定「可转发」与「记账归属」分两次读状态，trigger(client_disconnect) 插在
+// 两者之间就会改写这一帧的归属。
+// 本用例把交错做成确定性顺序（写前快照 → 触发取消 → 记账）：
+// ⛔ 若有人把归属改回「记账时刻读 detectedAt」，本用例 100% 失败
+// （tokens_after_cancel 会是刚记账的 7，而不是 0）。
+func TestFrameForwardAttributionUsesPreWriteSnapshot(t *testing.T) {
+	reg := newCancelRegistry(0, nil, time.Minute)
+	h, err := reg.register("attribution-1")
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	t.Cleanup(h.cancel)
+
+	// ① 写前快照：此刻处于 running，既允许转发，也不属于取消后转发。
+	allow, after := h.beginForward()
+	if !allow || after {
+		t.Fatalf("running 态 beginForward = (allow=%v, after=%v)，期望 (true, false)", allow, after)
+	}
+
+	// ② 检测发生在写成功之后、记账之前（旧实现正是在这里改写了归属）。
+	if !h.trigger(reasonClientDisconnect, false) {
+		t.Fatal("running 态 trigger 未推进状态机")
+	}
+
+	// ③ 记账用的是①的快照 ⇒ 该帧属于「检测前已发出」，⛔ 不计入 tokens_after_cancel。
+	h.noteFrameForwarded(7, after)
+	snap := h.snapshot()
+	if snap.TokensAfterCancel != 0 {
+		t.Errorf("tokens_after_cancel = %d，期望 0（该帧在检测前已发起写出）", snap.TokensAfterCancel)
+	}
+	if snap.FramesForwarded != 1 {
+		t.Errorf("frames_forwarded = %d，期望 1（转发事实不能因取消被抹掉）", snap.FramesForwarded)
+	}
+
+	// ④ 取消生效后不再放行：这是「真实路径上 tokens_after_cancel 恒为 0」的设计前提，
+	//    与①的归属口径互为两面（缺这一条，放行侧失控也会让计数静默为 0）。
+	if allow2, _ := h.beginForward(); allow2 {
+		t.Error("cancelled 态 beginForward 仍放行，期望拒绝（SC-4 的前提）")
+	}
+}

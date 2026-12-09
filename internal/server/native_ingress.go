@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,6 +54,10 @@ type nativeFlavor struct {
 	urlOf func(ep *registry.Endpoint) string
 	// usageOf 从一段 JSON（整段响应或单帧 SSE data）里取 usage 原文；无 ⇒ nil。
 	usageOf func(body []byte) json.RawMessage
+	// costPath 回答「cost_yuan 该写到哪个路径」：整段响应（stream=false）或
+	// 单帧 SSE（stream=true）。返回 nil = 这一帧不是写费用的位置（如 message_start）。
+	// 为什么放在 flavor 里：三个协议的 usage 位置不同，而引擎只该认识统一的接口。
+	costPath func(data []byte, stream bool) []string
 	// errOut 按协议写错误响应（各家的 error 形状不同，⛔ 不混用）。
 	errOut func(w http.ResponseWriter, status int, code, message string)
 }
@@ -360,7 +365,7 @@ func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *exe
 	w.Header().Set("X-Gateway-Endpoint", ep.Name)
 
 	if stream || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		streamDetail := s.copyNativeStream(w, h, resp, ep, f)
+		streamDetail := s.copyNativeStream(w, h, resp, ep, f, startTime)
 		u := h.finalUsage()
 		d := streamDetail
 		if d != nil {
@@ -392,11 +397,16 @@ func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *exe
 	}
 	u := s.usageOfBody(ep, f, b)
 	h.setFinalUsage(u)
-	// 费用只走响应头 + 计费日志，不往响应体注入：原生形状里的 usage 字段名各家不同
-	// （Responses 是 usage / Messages 是 usage 但语义不同），注入会破坏「原样转发」。
+	// 费用：头（兼容既有消费方）+ 响应体 usage.cost_yuan（与流式同一契约）。
+	// ⚠️ 2026-12-09 起不再"只走响应头"：流式拿不到头，两条路径必须给出同一份费用。
+	// 注入会改变 body 长度 ⇒ Content-Length 必须按新 body 重设，否则客户端截断。
 	if c, ok := s.nativeCost(h, ep, startTime); ok {
-		w.Header().Set("X-Gateway-Cost-CNY", formatCostYuan(c.CostMicros))
+		w.Header().Set("X-Gateway-Cost-CNY", formatCostYuan(c.CostYuan6))
 		w.Header().Set("X-Gateway-Cost-Source", string(c.Source))
+		if injected, ok2 := injectCostField(b, f, c.CostYuan6.String(), false); ok2 {
+			b = injected
+			w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 	h.markWritten()
@@ -414,7 +424,7 @@ func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *exe
 //
 // 不修会怎样：上游失败在可观测面上被记成正常完成，失败率统计永远偏低。
 func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *http.Response,
-	ep *registry.Endpoint, f nativeFlavor) *core.ErrorDetail {
+	ep *registry.Endpoint, f nativeFlavor, start time.Time) *core.ErrorDetail {
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "text/event-stream")
 	}
@@ -447,8 +457,19 @@ func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *ht
 			// 继续解码」的唯一观测量（TestCancelGracePeriodDeferred 断言它 > 2）。
 			// 漏调时恒为 0 ⇒ 延迟取消的「继续解码不转发」无法自证（实测该用例直接红）。
 			h.noteFrameRead()
-			if u := s.usageOfBody(ep, f, sseDataPayload(line)); u != nil {
-				last = u
+			// 费用注入（2026-12-09 老宅：「流式、非流式要一致以元计价」）：
+			// 先把本帧用量并进累计量（Anthropic 的输入在 message_start、输出在
+			// message_delta；只覆盖会把输入丢掉），再按协议决定这一帧要不要写
+			// cost_yuan。值来自与响应头/计费日志同一个 CalculateCost。
+			data := sseDataPayload(line)
+			if u := s.usageOfBody(ep, f, data); u != nil {
+				last = core.MergeUsage(last, u)
+				if c, ok := s.costOfUsage(last, ep, start); ok {
+					if injected, ok2 := injectCostField(data, f, c.CostYuan6.String(), true); ok2 {
+						line = rewriteSSEData(line, injected)
+						data = injected
+					}
+				}
 			}
 			// ⚠️【修复 2026-12-09】写失败不能立即 return，否则延迟取消窗口整体失效。
 			// 现象：TestCancelGracePeriodDeferred 报「执行快照未就绪」——客户端断连后
@@ -461,14 +482,19 @@ func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *ht
 			// ⚠️【修复 2026-12-09】已取消就绝不能再转发（SC-4：tokens_after_cancel 必须为 0）。
 			// 现象：countContent 认对 Responses 事件后，SC-4 实测取消后仍收到 1 个内容分片。
 			// 根因：取消检查在循环尾部，而写动作在检查之前 —— 取消生效后仍会多写一帧。
-			if !clientGone && !h.isCancelPending() && !h.isCancelled() {
-				if _, werr := w.Write(line); werr != nil {
-					h.trigger(reasonClientDisconnect, false)
-					clientGone = true
-				} else {
-					flush(w)
-					// 每转发一帧都要记数：SC-4 断言「取消点前已转发帧」，取消后必须为 0。
-					h.noteFrameForwarded(int64((len(line) + 1) / 2))
+			// ⚠️【修复 2026-12-09】可转发判定与「这一帧算不算取消后转发」必须同源：
+			// 见 execHandle.beginForward 的完整四段说明（现象 / 根因 / 取舍 / 不修的后果）。
+			// 一句话：分两次读状态会让检测前发出的帧被记账成检测后转发。
+			if !clientGone {
+				if allow, afterCancel := h.beginForward(); allow {
+					if _, werr := w.Write(line); werr != nil {
+						h.trigger(reasonClientDisconnect, false)
+						clientGone = true
+					} else {
+						flush(w)
+						// 每转发一帧都要记数：SC-4 断言「取消点前已转发帧」，取消后必须为 0。
+						h.noteFrameForwarded(int64((len(line)+1)/2), afterCancel)
+					}
 				}
 			}
 			// ⚠️【修复 2026-12-09】必须识别协议终态事件并主动收口。
@@ -481,8 +507,8 @@ func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *ht
 			// 靠 defer resp.Body.Close() 关闭上游，不额外造帧。
 			// 不修会怎样：任何「发完终态但保持连接」的上游都会让请求挂到超时，
 			// 表现为「网关偶发 5xx/超时」，而日志里上游其实是成功的。
-			if nativeStreamTerminal(sseDataPayload(line)) {
-				if nativeStreamFailed(sseDataPayload(line)) {
+			if nativeStreamTerminal(data) {
+				if nativeStreamFailed(data) {
 					return gwerrors.New(core.ErrUpstreamError, http.StatusBadGateway,
 						"upstream_stream_failed", "上游流内失败事件（response.failed / error）")
 				}
@@ -568,9 +594,15 @@ func (s *Server) finishNative(span *telemetry.Span, h *execHandle, ep *registry.
 	s.endNativeSpan(span, h, detail)
 }
 
-// nativeCost 取本次调用的费用（唯一取数口：响应头与计费日志同源同值）。
+// nativeCost 取本次调用的费用（唯一取数口：响应头、响应体与计费日志同源同值）。
 func (s *Server) nativeCost(h *execHandle, ep *registry.Endpoint, start time.Time) (core.Cost, bool) {
-	u := h.finalUsage()
+	return s.costOfUsage(h.finalUsage(), ep, start)
+}
+
+// costOfUsage 用任意一份用量算费用（流式逐帧注入时用合并后的累计量）。
+// ⚠️ 只在这里调 cost.CalculateCost：头 / body / 日志三处必须同源同值，
+// 各自算一遍迟早因峰时判定或档位取数不同而分叉。
+func (s *Server) costOfUsage(u *core.Usage, ep *registry.Endpoint, start time.Time) (core.Cost, bool) {
 	rates := s.curRates()
 	if u == nil || rates == nil {
 		return core.Cost{}, false
