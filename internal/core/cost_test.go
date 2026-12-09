@@ -27,7 +27,9 @@ func TestYuan6String(t *testing.T) {
 		math.MinInt64: "-9223372036854.775808",
 	}
 	for in, want := range cases {
-		if got := in.String(); got != want {
+		got := in.String()
+		t.Logf("Yuan6(%d).String() = %q（期望 %q）", int64(in), got, want)
+		if got != want {
 			t.Fatalf("Yuan6(%d).String() = %q，期望 %q", int64(in), got, want)
 		}
 	}
