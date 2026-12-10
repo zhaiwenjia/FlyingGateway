@@ -72,6 +72,9 @@ type fakeUpstream struct {
 	rateLimit     map[string]fakeRateLimit // 凭据值 → 限流行为（令牌轮换测试用）
 	pushMore      chan struct{}
 	holdLimit     time.Duration
+	// blockNext 非 nil ⇒ 下一个请求在写响应前阻塞，直到 close（并发闸用例用）。
+	// 只消费一次：先占住一个在途请求，再发第二个才能观察到「满」。
+	blockNext chan struct{}
 }
 
 // fakeRateLimit 是假上游按凭据值的限流行为：回 count 次 429（带 Retry-After）。
@@ -134,6 +137,17 @@ func (f *fakeUpstream) consumeRateLimit(authValue string) (bool, int) {
 	rl.count--
 	f.rateLimit[authValue] = rl
 	return true, rl.retryAfterSec
+}
+
+// setBlockNext 让下一个请求在写出响应前阻塞，直到返回的 release 被调用。
+// 并发闸用例用：先占住一个在途请求，再发第二个；release 幂等（sync.Once）。
+func (f *fakeUpstream) setBlockNext() (release func()) {
+	f.mu.Lock()
+	ch := make(chan struct{})
+	f.blockNext = ch
+	f.mu.Unlock()
+	var once sync.Once
+	return func() { once.Do(func() { close(ch) }) }
 }
 
 // push 推一帧文本增量（手动时序控制）。
@@ -203,7 +217,12 @@ func (f *fakeUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		events = evs
 	}
 	fail := f.requests <= f.failFirstN
+	block := f.blockNext
+	f.blockNext = nil
 	f.mu.Unlock()
+	if block != nil {
+		<-block
+	}
 
 	if fail {
 		w.Header().Set("Content-Type", "application/json")

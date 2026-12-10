@@ -150,8 +150,9 @@ func (s *Server) handleGeminiIngress(w http.ResponseWriter, r *http.Request) {
 	defer s.cancels.finish(h)
 	h.setExecTarget(ep.ProviderName, ep.UpstreamModel)
 
-	// 上下文判定：估算口径与 /v1/* 同一条（UTF-8 字节数折半向上取整 ⇒ 保守上界）。
-	estInput := (len(body) + 1) / 2
+	// 上下文判定：只按请求文本估算（与 nativeGuardText 同口径）；⚠️ 不拿整段 body ——
+	// 键名 / 标点 / inlineData base64 会把估算放大十几倍，见 geminiEstimateInput 的注释。
+	estInput := geminiEstimateInput(body)
 	outCap := geminiMaxOutputTokens(body)
 	if outCap <= 0 {
 		outCap = ep.MaxOutputTokens
@@ -163,6 +164,14 @@ func (s *Server) handleGeminiIngress(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 治理（上游请求之前）：scope / 限流 / 预算 / 护栏。护栏文本从原生请求体只读抽取。
+	// 调用方在途并发位：放在限流 / 预算之前 —— 被并发拒绝的请求不得消耗配额；
+	// defer 归还，覆盖流式 / 取消 / 错误 / 断连四类出口。
+	releaseCaller, ok := acquireCallerConcurrency(w, r)
+	if !ok {
+		return
+	}
+	defer releaseCaller()
+
 	est := int64(estInput + outCap)
 	if !s.checkIngressGovernance(w, r, model, ep, est, geminiGuardrailText(body), writeGeminiError) {
 		return
@@ -462,6 +471,23 @@ func geminiGuardrailText(body []byte) string {
 		}
 	}
 	return b.String()
+}
+
+// geminiEstimateInput 估算输入 token 的保守上界（上下文判定 / 限流 / 预算共用同一口径）。
+//
+// ⚠️ 2026-12-10（与 native_ingress.go 2026-12-09 的修法同源，本入口当时漏了）：
+// 【现象】旧实现用 (len(body)+1)/2 估算：同一段「你好」（6 字节）只要外面多包几层 JSON
+// 骨架、或带 8 KiB 的 inlineData.base64，估算就从 3 涨到 4171；配上 1000 的 context_window
+// 直接被判 OUT_OF_RANGE，合法请求被拒，配额 / 预算也被提前扣穿。
+// 【根因】body 里的键名、标点、mimeType 与 base64 数据都不是模型输入 token；用传输体积
+// 估模型输入，等于让「编码方式」决定「配额消耗」。
+// 【为什么这个修法】复用 geminiGuardrailText 的文本抽取口径（systemInstruction +
+// contents 的 text 部件），与 nativeGuardText 完全一致；不解析图片语义、不引 tokenizer。
+// 【不修会怎样】图片 / 音频 / 工具定义越多，估算越离谱：大 inlineData 请求几乎必然误拒，
+// 配额曲线与真实用量长期背离，且现象与「模型配置错误」难以区分。
+// 【为什么抽成函数】入口与回归用例必须用同一口径断言；写在 handler 里无法单测。
+func geminiEstimateInput(body []byte) int {
+	return (len(geminiGuardrailText(body)) + 1) / 2
 }
 
 // geminiUpstreamURL 拼上游 URL：{base_url}/models/{upstream_model}:{method}[?query]。
