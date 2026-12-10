@@ -493,6 +493,7 @@ func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *ht
 			// ⚠️【修复 2026-12-09】可转发判定与「这一帧算不算取消后转发」必须同源：
 			// 见 execHandle.beginForward 的完整四段说明（现象 / 根因 / 取舍 / 不修的后果）。
 			// 一句话：分两次读状态会让检测前发出的帧被记账成检测后转发。
+			forwarded := false
 			if !clientGone {
 				if allow, afterCancel := h.beginForward(); allow {
 					if _, werr := w.Write(line); werr != nil {
@@ -502,6 +503,7 @@ func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *ht
 						flush(w)
 						// 每转发一帧都要记数：SC-4 断言「取消点前已转发帧」，取消后必须为 0。
 						h.noteFrameForwarded(int64((len(line)+1)/2), afterCancel)
+						forwarded = true
 					}
 				}
 			}
@@ -519,6 +521,23 @@ func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *ht
 				if nativeStreamFailed(data) {
 					return gwerrors.New(core.ErrUpstreamError, http.StatusBadGateway,
 						"upstream_stream_failed", "上游流内失败事件（response.failed / error）")
+				}
+				// ⚠️【修复 2026-12-10】终态行之后必须补一个空行（SSE 事件终止符）。
+				// 现象：真实 Web 回合里 NGAS 的 llm.client 记录
+				//   `settle-debug ... usage_none=True`，于是结算走「没跑成 ⇒ 全额
+				//   退款」分支：既不扣费、也不写 usage_records；裸 curl 却能看到
+				//   response.completed 帧，抓包显示正文末尾只有一个 \n。
+				// 根因：本函数读到终态事件那一行就 return（见上一条注释「收到即转发
+				//   完毕」），而 SSE 的一个事件是「若干字段行 + 一个空行」——空行没
+				//   转发 ⇒ openai SDK 的 SSEDecoder 不派发最后一帧 ⇒ 客户端拿不到
+				//   response.usage（含 cost_yuan）。
+				// 为什么这么修：只补协议要求的**事件终止符**，不加帧、不改 data；且
+				//   只在终态行确实转发成功时补（客户端已断开 / 已取消 ⇒ 不补）。
+				// 不修会怎样：任何按 SSE 规范解析的客户端都会丢掉终态帧——计费、
+				//   预算与用量台账全部失明，且失败是静默的。
+				if forwarded {
+					_, _ = w.Write([]byte("\n"))
+					flush(w)
 				}
 				return nil
 			}
