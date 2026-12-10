@@ -684,7 +684,7 @@ SHA-256）：轮换 key 后用 `printf '%s' '<new-key>' | shasum -a 256` 更新 
 | --- | --- | --- | --- |
 | 上游模型端点 | 必需（至少一个） | 模型调用 | 注册表 `endpoints[]`（6.4） |
 | Redis | 否（仅多实例共享计数） | 限流 / 预算 / 429 冷却跨实例一份 | `-A` + `GATEWAY_REDIS_PASSWORD`（8.3） |
-| PostgreSQL | ⛔ **不使用** | —（无状态网关，不落库） | 无（8.4） |
+| PostgreSQL | ⛔ FG 不使用 | 由 NGAS 连接（账号 / run 台账 / 回合队列） | NGAS 侧 `AGENT_PG_DSN`（8.5） |
 | NGAS 内省端点 | 否（仅虚拟 key） | 静态 `callers` 未命中时校验虚拟 key | 注册表 `virtual_keys`（6.5） |
 | 本地 Ollama（可选） | 否 | embedding / 环回上游 | 注册表 + `-allow-loopback` |
 
@@ -828,10 +828,82 @@ docker exec -e REDISCLI_AUTH="$GATEWAY_REDIS_PASSWORD" -i fg-redis redis-cli --s
 
 ⚠️ **别把两个系统的库搞混**：FG 与 NGAS 是独立两家，FG 只经 **HTTP** 调 NGAS 的虚拟 key
 内省端点（`internal/introspect`），**⛔ 不访问 NGAS 的 PostgreSQL**（见 6.5）。NGAS 的 PG 怎么起、
-怎么连，属于 NGAS 仓的部署文档，本仓不涉及。
+怎么连，由 NGAS 仓负责；联调所需的 PG 容器与内省端点见 8.5。
 
 要把用量持久化：在 FG 之外采集 `/metrics` 或结构化日志（Prometheus + 远端存储、日志管道），
 或自行改代码加存储层 —— 现有配置**没有**这个开关。
+
+### 8.5 与 NGAS 联调：PG 容器与内省端点
+
+本节是**跨仓边界**：PG 归 NGAS，FG 只配 HTTP 内省；NGAS 侧细节以其仓 README / `api.md` 为准。
+
+**1）PG 容器（NGAS 用，FG 不连）**：
+
+```bash
+export NGAS_PG_PASSWORD='<强密码>'
+docker run -d --name ngas-pg --restart unless-stopped \
+  -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_PASSWORD="$NGAS_PG_PASSWORD" \
+  -e POSTGRES_DB=ngas_logs \
+  -v ngas-pg-data:/var/lib/postgresql/data \
+  --health-cmd "pg_isready -U postgres -d ngas_logs" \
+  postgres:16-alpine
+```
+
+- 默认库 `ngas_logs`、用户 `postgres`；NGAS 的默认 DSN 是
+  `postgresql://postgres:ngas@127.0.0.1:5432/ngas_logs` —— 改了密码就同步改 `AGENT_PG_DSN`。
+- 表由 NGAS **首次登录幂等建好**（库要事先存在；上面的 `POSTGRES_DB` 已建）。
+- NGAS 侧只认 DSN：`AGENT_PG_DSN`（读写）；TUI / WebUI 读可另配 `AGENT_PG_DSN_RO`（空 = 回落读写 DSN）。
+- ⚠️ 端口只给 NGAS：FG **不连 PG**，`-p` 绑 `127.0.0.1` 即可；生产别用 NGAS 仓的默认口令 `ngas`。
+
+**2）NGAS 内省端点（FG 校验虚拟 key 的唯一接口）**：
+
+```bash
+# 在 NGAS 仓执行；服务令牌与 FG 侧必须是同一个值
+export AGENT_PG_DSN='postgresql://postgres:<强密码>@127.0.0.1:5432/ngas_logs'
+export FG_INTROSPECT_TOKEN='<服务令牌>'
+uv run python -m app.introspect_api --port 8898
+```
+
+- 默认只绑 `127.0.0.1`（⛔ 不绑公网），路径 `/internal/virtual-keys/introspect`；
+- `FG_INTROSPECT_TOKEN` 缺失 ⇒ 端点拒绝启动；请求必须带 `Authorization: Bearer <同一个 token>`；
+- 依赖 PG：`AGENT_PG_DSN` 不通 ⇒ 端点回 503 `dependency unavailable`；
+- ⚠️ 它不是 NGAS 的 REST / Web 端口：REST 默认 8081、Web 默认 8787，内省默认 **8898**。
+
+**3）FG 侧只配 `virtual_keys`**（注册表，改后需重启；字段全表见 6.5）：
+
+```json
+"virtual_keys": {
+  "enabled": true,
+  "introspect_url": "http://127.0.0.1:8898/internal/virtual-keys/introspect",
+  "token_env": "FG_INTROSPECT_TOKEN",
+  "cache_ttl": "5s",
+  "neg_cache_ttl": "30s",
+  "timeout": "300ms",
+  "fail_mode": "closed"
+}
+```
+
+FG 进程环境给同一个令牌：`FG_INTROSPECT_TOKEN='<服务令牌>'`（`token_env` 只写**变量名**，⛔ 令牌不入配置）。
+`fail_mode` 只允许 `closed`：NGAS 不可达 / 令牌被拒 ⇒ FG 401（不放行）；有效结果缓存 5s、无效 30s，
+同一 key 的并发未命中只打一次 NGAS。
+
+**4）联调验收**：
+
+```bash
+# 直连内省（不经过 FG）
+curl -s -X POST http://127.0.0.1:8898/internal/virtual-keys/introspect \
+  -H "Authorization: Bearer $FG_INTROSPECT_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"token":"ngk_..."}'
+# {"active": true, ...} / {"active": false}
+
+# 经 FG 入口用 NGAS 签发的虚拟 key
+curl -s http://127.0.0.1:8080/v1/models -H "Authorization: Bearer ngk_..."
+```
+
+启动顺序：NGAS 调模型要先有 FG（NGAS README 的「运行前先启动 FG」），而 FG 校验虚拟 key 要先有
+NGAS 内省端点 ⇒ **两边都起来后再放流量**。PG 端口只对 NGAS 开放，FG 侧没有任何 PG 连接参数。
 
 ## 九、与 LiteLLM 的性能对比
 
