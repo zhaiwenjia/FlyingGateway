@@ -145,6 +145,14 @@ func (s *Server) handleNativeIngress(w http.ResponseWriter, r *http.Request, f n
 		return
 	}
 
+	// 调用方在途并发位：放在限流 / 预算之前 —— 被并发拒绝的请求不得消耗配额；
+	// defer 归还，覆盖流式 / 取消 / 错误 / 断连四类出口。
+	releaseCaller, ok := acquireCallerConcurrency(w, r)
+	if !ok {
+		return
+	}
+	defer releaseCaller()
+
 	est := int64(estInput + outCap)
 	if !s.checkIngressGovernance(w, r, model, ep, est, guardText, f.errOut) {
 		return

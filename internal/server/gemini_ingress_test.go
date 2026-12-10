@@ -399,3 +399,63 @@ func TestGeminiIngressStreamsFramesVerbatim(t *testing.T) {
 		t.Errorf("Content-Type 期望 text/event-stream，实际 %q", ct)
 	}
 }
+
+// TestGeminiIngressEstimateIgnoresInlineData 钉住 2026-12-10 的输入估算口径：
+// 只按请求文本（systemInstruction + contents 的 text 部件）估算，不随 JSON 骨架 /
+// inlineData 的 base64 数据膨胀。
+//
+// 【为什么必须钉住】旧口径 (len(body)+1)/2 会把键名、标点、mimeType 与整段 base64
+// 都算成输入 token。本用例的文本只有「你好」6 字节（估算 3），图片数据 8 KiB；
+// 旧口径估成 4k+，配上 1000 的 context_window 会被误判 OUT_OF_RANGE（400），
+// 而正确口径下 3 + 10 远小于窗口，必须放行并照常转发。
+func TestGeminiIngressEstimateIgnoresInlineData(t *testing.T) {
+	env := newGeminiEnv(t, func(base string) []epSpec {
+		ep := geminiEP(base)
+		ep.ctxWindow = 1000
+		ep.maxOut = 100
+		return []epSpec{ep}
+	}, nil)
+
+	inline := strings.Repeat("A", 8<<10) // 模拟 inlineData 的 base64 载荷
+	reqBody := `{"contents":[{"role":"user","parts":[{"text":"你好"},{"inlineData":{"mimeType":"image/png","data":"` + inline + `"}}]}],"generationConfig":{"maxOutputTokens":10}}`
+
+	resp, got := env.post("/v1beta/models/gemini-2.5-pro:generateContent", reqBody, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("状态码期望 200（文本仅 3 token，远小于 1000 窗口），实际 %d（body=%s）", resp.StatusCode, got)
+	}
+	if want := "/models/gemini-2.5-pro-001:generateContent"; env.up.lastPath() != want {
+		t.Errorf("上游路径期望 %q，实际 %q", want, env.up.lastPath())
+	}
+	if string(env.up.lastBody()) != reqBody {
+		t.Errorf("请求体必须逐字转发：期望 %q，实际 %q", reqBody, string(env.up.lastBody()))
+	}
+}
+
+// TestGeminiEstimateInputTextOnly 钉住估算公式本身：只取 systemInstruction +
+// contents 的 text，UTF-8 字节数折半向上取整；骨架 / inlineData 不参与。
+func TestGeminiEstimateInputTextOnly(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"仅 contents 文本", `{"contents":[{"parts":[{"text":"你好"}]}]}`, 3},
+		{"system + contents 合并", `{"systemInstruction":{"parts":[{"text":"abc"}]},"contents":[{"parts":[{"text":"de"}]}]}`, 3},
+		{"空文本", `{"contents":[]}`, 0},
+	}
+	for _, c := range cases {
+		if got := geminiEstimateInput([]byte(c.body)); got != c.want {
+			t.Errorf("%s：期望 %d，实际 %d", c.name, c.want, got)
+		}
+	}
+
+	// 同一段文本 + 大骨架 / inlineData：估算不得随 body 体积变化。
+	inline := strings.Repeat("A", 32<<10)
+	big := `{"contents":[{"parts":[{"text":"你好"},{"inlineData":{"mimeType":"image/png","data":"` + inline + `"}}]}],"padding":"` + strings.Repeat("B", 32<<10) + `"}`
+	if got, want := geminiEstimateInput([]byte(big)), 3; got != want {
+		t.Errorf("大骨架 + inlineData：期望 %d，实际 %d（body 字节数 %d）", want, got, len(big))
+	}
+	if bodyBased := (len(big) + 1) / 2; bodyBased <= 1000 {
+		t.Fatalf("测试样本不够大（按 body 估算仅 %d），无法区分两种口径", bodyBased)
+	}
+}

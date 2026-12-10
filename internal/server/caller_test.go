@@ -587,3 +587,99 @@ func TestCallerConcurrencyLimitFromRegistry(t *testing.T) {
 func resp200OK(e *env, body string, auth map[string]string) *http.Response {
 	return e.postJSON("/v1/responses", body, auth)
 }
+
+// TestCallerConcurrencyLimitHTTP 钉住调用方级并发闸的 HTTP 语义：
+// concurrency_limit=1 时，第二个并发请求必须 429 + Retry-After + wait.phase=waiting_for_concurrency；
+// 首个请求收口后新请求恢复；拒绝不泄漏位。
+func TestCallerConcurrencyLimitHTTP(t *testing.T) {
+	e := newEnv(t, func(base string) []epSpec { return []epSpec{primaryEP(base)} }, nil, nil, map[string]any{
+		"callers": []map[string]any{
+			{
+				"name":              "conc",
+				"keys":              []map[string]any{{"key_hash": sha256hex("ck-conc"), "expires_at": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339Nano)}},
+				"scope":             map[string]any{"models": []string{"gpt-4o-mini"}, "endpoints": []string{"primary"}},
+				"concurrency_limit": 1,
+			},
+		},
+	})
+	e.up.setEvents(loadSSE(t, "openai_responses_stream.sse"))
+	release := e.up.setBlockNext()
+	t.Cleanup(release) // 用例中途失败也不把假上游挂死
+
+	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_output_tokens":10}`
+	auth := map[string]string{"Authorization": "Bearer ck-conc"}
+
+	// 第一个请求在 goroutine 里跑（不能调 t.Fatalf），阻塞在上游，占住调用方并发位。
+	firstDone := make(chan *http.Response, 1)
+	firstErr := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequest(http.MethodPost, e.http.URL+"/v1/responses", strings.NewReader(body))
+		if err != nil {
+			firstErr <- err
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer ck-conc")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			firstErr <- err
+			return
+		}
+		firstDone <- resp
+	}()
+
+	// 等第一个请求真正打到上游（此刻并发位已被占用）。
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if n, _, _, _ := e.up.stats(); n >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("首个请求未到达上游")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	resp := e.postJSON("/v1/responses", body, auth)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("第二个并发请求 = %d，期望 429（concurrency_limit=1）", resp.StatusCode)
+	}
+	if ra := resp.Header.Get("Retry-After"); ra != "1" {
+		t.Errorf("Retry-After = %q，期望 1", ra)
+	}
+	m := readBody(t, resp)
+	errObj, _ := m["error"].(map[string]any)
+	if errObj == nil {
+		t.Fatalf("429 响应缺少 error 对象: %v", m)
+	}
+	if errObj["code"] != "rate_limit" {
+		t.Errorf("code = %v，期望 rate_limit", errObj["code"])
+	}
+	wait, _ := errObj["wait"].(map[string]any)
+	if wait == nil || wait["phase"] != "waiting_for_concurrency" {
+		t.Errorf("wait = %v，期望 phase=waiting_for_concurrency", wait)
+	}
+
+	// 释放首个请求：它必须正常收口，且并发位归还。
+	release()
+	select {
+	case err := <-firstErr:
+		t.Fatalf("首个请求失败: %v", err)
+	case first := <-firstDone:
+		_, _ = io.ReadAll(first.Body)
+		first.Body.Close()
+		if first.StatusCode != http.StatusOK {
+			t.Fatalf("首个请求 = %d，期望 200", first.StatusCode)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("首个请求在释放后未收口")
+	}
+
+	// 位已归还：新请求恢复。
+	resp3 := e.postJSON("/v1/responses", body, auth)
+	if resp3.StatusCode != http.StatusOK {
+		t.Fatalf("首个收口后新请求 = %d，期望 200（并发位已归还）", resp3.StatusCode)
+	}
+	_, _ = io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+}

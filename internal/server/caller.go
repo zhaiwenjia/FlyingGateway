@@ -86,6 +86,32 @@ func (e *callerEntry) release() {
 	}
 }
 
+// acquireCallerConcurrency 为已鉴权调用方占用一个在途位（未登记 / limit=0 ⇒ no-op）。
+// 超限 ⇒ 429 + Retry-After + wait.phase=waiting_for_concurrency（与端点并发位同口径）。
+//
+// ⚠️ 2026-12-10：tryAcquire / release 此前只有单元测试，数据面没有调用点 ⇒
+// 注册表登记 concurrency_limit 也完全不生效（配置被静默忽略比没有更危险：
+// 部署方以为单个调用方打不满）。接线放在限流 / 预算扣减之前、上游执行之前：
+//   - 被并发拒绝的请求不消耗限流桶 / 预算（否则拒绝本身会白扣配额）；
+//   - 被 scope / 护栏拒绝的请求只短暂占位，defer 立即归还；
+//   - defer 覆盖流式、取消、错误与断连四类出口，保证恰好归还一次。
+//
+// 【不修会怎样】一个调用方可以把端点容量打满，其他调用方全部饿死；
+// 而 /admin 与日志里看不到任何拒绝，容量规划建立在一个不存在的闸上。
+func acquireCallerConcurrency(w http.ResponseWriter, r *http.Request) (release func(), ok bool) {
+	ce := callerEntryOf(r)
+	if ce == nil {
+		return func() {}, true
+	}
+	if !ce.tryAcquire() {
+		writeRetryAfterWait(w, time.Second, string(core.ErrRateLimit), "rate_limit",
+			fmt.Sprintf("调用方 %q 的在途并发已达上限 %d（concurrency_limit），请稍后重试", ce.name, ce.maxInFlight),
+			"waiting_for_concurrency")
+		return nil, false
+	}
+	return ce.release, true
+}
+
 // callerAuth 是调用方鉴权 + scope 三闸 + 审计（registry callers 单源）。
 type callerAuth struct {
 	entries []*callerEntry
