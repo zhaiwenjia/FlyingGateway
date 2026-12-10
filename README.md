@@ -102,7 +102,7 @@
 | 显式取消 | `X-Client-Request-Id` + `/v1/cancel`，在途 409 语义、fire-and-forget | 6.1 |
 | 错误九分类 | 归一 type + 具体 code；429 一律带 `Retry-After`；网关不重试 | 6.3 |
 | 配置热加载 | 两态清单（可热更 / 需重启），先校验后原子替换 | 6.4 |
-| 多实例部署 | Redis 跨实例共享配额；故障 fail-open + 告警 | 6.4 |
+| 多实例部署 | Redis 跨实例共享配额；故障 fail-open + 告警 | 6.4、8.3 |
 | 管理面与指标 | `/admin/*` + Prometheus `/metrics`（默认关闭，⛔ 不绑公网） | 6.4 |
 | 费用计量 | 费率表驱动，预估扣减、收口结算 | 6.4 |
 | 安全 | 凭据只存环境变量引用、日志轨迹统一脱敏、出网默认禁内网 | 一 |
@@ -191,7 +191,8 @@ prompt 与 API key）⇒ 本机起服务请显式绑环回（上面示例的 `-l
 - **数据面 TLS**（非环回强制）：`-tls-cert` + `-tls-key`（成对，最低 TLS 1.2）；
   再加 `-tls-client-ca` 即启用 mTLS（强制校验每个连入的客户端证书）；
 - **本地环回上游**（Ollama 等）：加 `-allow-loopback`；
-- **多实例共享配额**：`-redis-addr host:port`（密码走 `GATEWAY_REDIS_PASSWORD`）。
+- **多实例共享配额**：`-redis-addr host:port`（密码走 `GATEWAY_REDIS_PASSWORD`；
+  容器对接、验证命令与限制见 8.3）。
 
 **5. 验证**
 
@@ -550,7 +551,7 @@ usage）→ `message_stop`。
   ⚠️ `virtual_keys` 在启动期装配（内省客户端 + 缓存）：改配置后须**重启生效**，热加载不重接客户端。
 - **多实例部署**：`-redis-addr` 接 Redis 后限流/预算/上游 429 冷却计数**跨实例一份配额**
   （Lua 原子扣减 + `TIME` 统一时钟；不设 = 内存单实例模式）；Redis 故障时限流/预算
-  fail-open 放行 + warn 告警（业务可用性优先，恢复自动回归）。
+  fail-open 放行 + warn 告警（业务可用性优先，恢复自动回归）。容器接法、验证与对接限制见 8.3。
 
 ### 6.5 调用方校验（注册表 `callers`）
 
@@ -672,7 +673,167 @@ SHA-256）：轮换 key 后用 `printf '%s' '<new-key>' | shasum -a 256` 更新 
 | `--guardrail-webhook`        | `-W` | 护栏 Webhook URL（空 = 只做正则）                                               | —                              |
 | `--version`                  | `-V`  | 打印版本号后退出                                                                | —                              |
 
-## 八、与 LiteLLM 的性能对比
+## 八、配置与外部依赖对接
+
+配置分三层，另有一个可选的外部依赖：命令行参数管启动形态与治理阈值，环境变量管凭据与密码，
+注册表 / 费率表（JSON）管端点与计价；Redis 不是配置文件里的字段，靠 `-A` + 环境变量接线（8.3）。
+凭据规则不变：
+**注册表只写变量名（`credential_ref`），真值只进进程环境**，⛔ 不入库、不进日志、不进命令行明文。
+
+| 依赖 | 是否必需 | 用途 | 配置入口 |
+| --- | --- | --- | --- |
+| 上游模型端点 | 必需（至少一个） | 模型调用 | 注册表 `endpoints[]`（6.4） |
+| Redis | 否（仅多实例共享计数） | 限流 / 预算 / 429 冷却跨实例一份 | `-A` + `GATEWAY_REDIS_PASSWORD`（8.3） |
+| PostgreSQL | ⛔ **不使用** | —（无状态网关，不落库） | 无（8.4） |
+| NGAS 内省端点 | 否（仅虚拟 key） | 静态 `callers` 未命中时校验虚拟 key | 注册表 `virtual_keys`（6.5） |
+| 本地 Ollama（可选） | 否 | embedding / 环回上游 | 注册表 + `-allow-loopback` |
+
+### 8.1 环境变量与 `.env`
+
+变量清单见「五、快速开始 / 2. 配环境变量」，这里只补三条容易踩的：
+
+- **上游凭据**：注册表 `credential_ref` 写的是**变量名**，真值由环境注入；同一端点多把 key 用
+  逗号 / 换行分隔（见 6.4）。
+- **Redis 密码**：`GATEWAY_REDIS_PASSWORD` 只在 `-A` 模式读；留空 = 不发 `AUTH`。
+- **管理面 / 虚拟 key**：`GATEWAY_ADMIN_TOKEN` 缺失时开 `-admin-listen` 直接拒启；
+  `virtual_keys.token_env` 同样只写**变量名**，⛔ 不写令牌本身（见 6.5）。
+
+⚠️ **网关不自动读 `.env`**（代码里没有 dotenv 加载）：`.env` 只是给 shell 的模板，启动前显式导入：
+
+```bash
+set -a; . ./.env; set +a
+```
+
+systemd / 容器部署把同样的键值放进 `Environment=` / `-e` / 编排 secret，
+⛔ 不要把凭据写进注册表或启动参数。
+
+### 8.2 注册表与费率表
+
+- `config/gateway.example.json` —— 端点注册表（字段逐条见 6.4；`callers` / `virtual_keys` 见 6.5）；
+- `config/rates.json` —— 费率表（每模型各类 token 的绝对单价，费用计量数据源）。
+
+热加载（`SIGHUP` / `POST /admin/reload`）只覆盖 6.4 列出的可热更字段；端点增删、
+`rate_limit` / `concurrency_limit` / `limits_group` / `breaker` / `credential_rate_limits` /
+`callers` / `virtual_keys` **需重启**（显式拒绝并列出）。
+
+### 8.3 Redis 容器对接（多实例共享计数）
+
+**什么时候需要**：单实例**不需要** —— 内存存储与 Redis 语义逐条对齐，单实例零损失。
+多实例且要「所有实例合计一份配额」时才接 Redis，接上后共享的是：
+
+- 端点 / `limits_group` 的契约限流桶（`rate_limit`）、调用方 `callers.rate_limit` 桶；
+- 上游多 key 令牌池的三层配额桶（`credential_rate_limits`）；
+- 调用方 token 预算（`-B` 或 `callers.scope.token_budget`）；
+- 上游 429 冷却截止时刻。
+
+⚠️ **仍然不共享**（多实例 = N 份，别指望 Redis）：`-C/-R` 全局限流桶、`-i` 并发闸、
+熔断三态（R23 显式声明）。Redis 只外置**计数**，不改这三者的进程内边界。
+
+**1）起容器**（单机形态即可）：
+
+```bash
+export GATEWAY_REDIS_PASSWORD='<强密码>'   # ⛔ 别把密码直接写在命令行里
+docker run -d --name fg-redis --restart unless-stopped \
+  -p 127.0.0.1:6379:6379 \
+  redis:7-alpine \
+  redis-server --requirepass "$GATEWAY_REDIS_PASSWORD" \
+               --maxmemory-policy noeviction \
+               --appendonly no
+```
+
+或 compose（同目录的 `.env` 由 compose 自己读取 —— 那是 compose 的行为，不是网关的）：
+
+```yaml
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${GATEWAY_REDIS_PASSWORD}",
+              "--maxmemory-policy", "noeviction", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+```
+
+⚠️ 密码会进容器启动参数（`docker inspect` 可见）与 shell 历史；仅限受控宿主机，
+生产用编排 secret / 密钥管理注入。网关若也在容器里，把 `-A` 改成 compose 服务名
+（`redis:6379`）并去掉宿主端口映射；本仓**不提供 Dockerfile / 镜像**，默认以宿主机二进制运行。
+
+**2）启动网关指向它**：
+
+```bash
+export GATEWAY_REDIS_PASSWORD='<强密码>'
+./bin/gateway -config config/gateway.json -rates config/rates.json \
+  -listen 127.0.0.1:8080 \
+  -A 127.0.0.1:6379 \
+  -B 1000000
+```
+
+⚠️ `-A` 只换**计数存储**，不等于开了限流：桶仍要按注册表 `rate_limit` / `callers.rate_limit`
+登记，预算要 `-B` 或 `callers.scope.token_budget`。两样都没开时 Redis 里不会出现任何 `fg:*` 键，
+接了等于没接；`-C/-R` 与 `-i` 走进程内，不会碰 Redis。
+
+启动日志出现这行即接线完成（带地址）：
+
+```
+共享计数存储已启用（Redis） addr=127.0.0.1:6379
+```
+
+**3）验证**：
+
+```bash
+# 连通性 + Lua 可用（FG 的扣减全是 EVAL，Redis 必须允许脚本）
+docker exec -e REDISCLI_AUTH="$GATEWAY_REDIS_PASSWORD" -i fg-redis redis-cli PING          # PONG
+docker exec -e REDISCLI_AUTH="$GATEWAY_REDIS_PASSWORD" -i fg-redis redis-cli EVAL "return 1" 0   # (integer) 1
+```
+
+跑一点流量后核对键（键名即上面列的共享面）：
+
+```bash
+docker exec -e REDISCLI_AUTH="$GATEWAY_REDIS_PASSWORD" -i fg-redis redis-cli --scan --pattern 'fg:*'
+# fg:rl:group:<limits_group> / fg:rl:caller:<name> / fg:budget:caller:<name> / fg:cool:<credential_ref>:<n>
+```
+
+⚠️ **启动不拨号**：`-A` 只在内存里记下地址，**不做连接自检**（新建连接也只发 `AUTH`）。
+地址不通 / 密码错时网关照样启动、`/health` 照样 ok，故障要到请求路径上才暴露：
+
+```
+共享计数存储故障（限流/预算 fail-open 放行，恢复后自动回归）
+```
+
+⇒ 限流 / 预算 / 冷却**退化为放行**（显式告警，⛔ 不静默）。部署验收必须做上面的
+`PING` / `EVAL` + 键核对，**别只看启动成功**。
+
+**4）对接限制**（实现口径，不是建议值）：
+
+| 项 | 口径 |
+| --- | --- |
+| 拓扑 | 单一静态 `host:port`（单机 / 主从都行）；⛔ 不支持 Redis Cluster —— `TryTake` 一次 `EVAL` 可能带多个计数键，跨 slot 直接 `CROSSSLOT`；⛔ 不支持 Sentinel 自动故障转移（地址不做发现） |
+| 认证 | 只发 `AUTH <password>`（`GATEWAY_REDIS_PASSWORD`）；⛔ 不支持 ACL 用户名（Redis 6 的 `AUTH user pass` 形态） |
+| 加密 | 明文 RESP2，⛔ **不支持 TLS**；跨主机部署走私网或外层加密通道 |
+| 淘汰 | 计数键**不设 TTL**（只有冷却键 `SET … PX`）⇒ 必须 `maxmemory-policy noeviction`；键被淘汰 = 配额瞬间回满、预算清零。内存打满时写入报错 ⇒ 走同一 fail-open 告警，建议独占实例、⛔ 不与业务缓存混用 |
+| 持久化 | 容器重建、或未做持久化时重启 ⇒ 桶回满、预算归零、冷却清空 —— 口径等同「进程重启」，不是数据丢失故障 |
+| 连接与命令 | 每实例连接池 8、单次读写超时 3s；命令面只有 `EVAL` / `GET` / `AUTH`（自研最小 RESP2 客户端，⛔ 不引第三方 Redis 库） |
+
+### 8.4 PostgreSQL：本项目不连接
+
+**结论**：FlyingGateway **没有 PostgreSQL 依赖，也没有任何 PG 连接参数** —— `go.mod` 无 PG 驱动，
+代码里没有 DSN / 连接池 / ORM，注册表与命令行都没有数据库字段。给网关起一个 PG 容器，
+对 FG **不产生任何配置项，也不会被连接**。
+
+为什么：FG 是**无状态网关** ——
+
+- 端点注册表、费率表是**文件**（`-config` / `-rates`），热加载原子替换；
+- 运行期计数在**进程内存**（单实例）或 **Redis**（多实例），不落库；
+- 用量与费用以响应里的 `usage.cost_yuan` 回传，并以 Prometheus `GET /metrics` 暴露，不做库内记账。
+
+⚠️ **别把两个系统的库搞混**：FG 与 NGAS 是独立两家，FG 只经 **HTTP** 调 NGAS 的虚拟 key
+内省端点（`internal/introspect`），**⛔ 不访问 NGAS 的 PostgreSQL**（见 6.5）。NGAS 的 PG 怎么起、
+怎么连，属于 NGAS 仓的部署文档，本仓不涉及。
+
+要把用量持久化：在 FG 之外采集 `/metrics` 或结构化日志（Prometheus + 远端存储、日志管道），
+或自行改代码加存储层 —— 现有配置**没有**这个开关。
+
+## 九、与 LiteLLM 的性能对比
 
 受控基准（固定 300ms 上游延迟，闭合式 1→16384 并发指数阶梯，2 轮取中位；两侧同假上游同压测器；
 生产形配置 = 契约桶开 + 并发闸 16000 + 过载闸 16500）：
@@ -692,7 +853,7 @@ SHA-256）：轮换 key 后用 `printf '%s' '<new-key>' | shasum -a 256` 更新 
 - 口径注记：吞吐为**成功口径**；顶档（c≥8192）轮间方差大（一轮出 502 浪潮、一轮排队无失败），图为 2 轮中位。
 - 单源 IP 出站本地端口 bind 排他（16384 端口池）是超高并发的硬上限；部署建议：多源 IP / 多实例横向扩出站。
 
-## 九、测试与版本
+## 十、测试与版本
 
 ```bash
 gofmt -l .            # 格式门禁（有输出即失败）
