@@ -226,7 +226,8 @@
           "MiniMax/MiniMax-M4",
           "Qwen/Qwen4-Max"
         ]
-      }
+      },
+      "concurrency_limit": 16
     }
   ]
 }
