@@ -84,6 +84,43 @@ func usageCostOf(t *testing.T, raw string, path ...string) string {
 	return s
 }
 
+
+// TestResponsesNonStreamCostSurvivesGzipAccept 钉住 2026-12-13 实测缺陷：
+//
+//	【现象】客户端带 `Accept-Encoding: gzip` 时，非流式响应**没有**
+//	  `X-Gateway-Cost-CNY` 头、body 里也**没有** `usage.cost_yuan`；
+//	  同一个 body 用不带该头的 curl 请求则两者都有。
+//	【根因】转发层把调用方的 `Accept-Encoding` 原样带给上游 ⇒ Go 的
+//	  http.Transport 只有在**自己**添加该头时才透明解压；头是调用方给的，
+//	  resp.Body 就是压缩字节 ⇒ usageOfBody 解析失败 ⇒ nativeCost 认为无用量 ⇒
+//	  整段成本注入被跳过（头与 body 一起消失）。
+//	【修法】转发头时**剥掉 Accept-Encoding**，让 Transport 自行协商并透明解压。
+//	【不修会怎样】凡是用 httpx / requests / 浏览器这条链路的调用方，
+//	  费用全部落不到 usage_records（实测 29%→本地费率兜底，账目失真）。
+func TestResponsesNonStreamCostSurvivesGzipAccept(t *testing.T) {
+	env := newNativeEnv(t, []epSpec{costResponsesEP("")})
+	setTestRates(env.srv, costTestRates(t))
+	env.up.setResponse(200, `{"id":"r","usage":{"input_tokens":1000,"output_tokens":500}}`)
+
+	resp, body := env.post("/v1/responses", `{"model":"gpt-alias","input":"hi"}`,
+		map[string]string{"Accept-Encoding": "gzip, deflate"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态码期望 200，实际 %d（%s）", resp.StatusCode, body)
+	}
+	// ⚠️ 不能断言「上游没有 Accept-Encoding」：剥掉之后 Go 的 Transport 会**自己**
+	// 补一个 `gzip`（正是这一步让它透明解压）。要断言的是「没有把调用方的原值
+	// 转发过去」——原值带 `deflate`，Go 自补的只有 `gzip`。
+	if got := env.up.lastHeaders().Get("Accept-Encoding"); got == "gzip, deflate" {
+		t.Fatalf("上游收到了调用方的 Accept-Encoding=%q ⇒ Transport 不会透明解压，成本注入会整段跳过", got)
+	}
+	if got, want := resp.Header.Get("X-Gateway-Cost-CNY"), "0.003000"; got != want {
+		t.Fatalf("响应头费用 = %q，期望 %q", got, want)
+	}
+	if got := usageCostOf(t, body, "usage", "cost_yuan"); got != "0.003000" {
+		t.Fatalf("body usage.cost_yuan = %q，期望 0.003000（%s）", got, body)
+	}
+}
+
 // setTestRates 只替换费率，保留 New() 装好的注册表快照。
 // ⚠️ 直接 cfg.Store(&gatewayCfg{rates: rs}) 会把 registry 也清空 ⇒ Gemini 入口
 // 在 Lookup 处 nil 指针 panic（2026-12-09 实测）。费率是"加一项"，不是"换整份配置"。
