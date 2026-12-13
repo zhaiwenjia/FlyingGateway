@@ -186,7 +186,7 @@
     {
       "name": "local-embed",
       "base_url": "http://127.0.0.1:11434/v1",
-      "model": "qwen3-embedding-0.6b",
+      "model": "qwen3-embedding",
       "upstream_model": "qwen3-embedding:0.6b",
       "credential_ref": "EMBEDDING_API_KEY",
       "timeout_s": 60

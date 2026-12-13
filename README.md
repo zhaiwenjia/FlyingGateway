@@ -213,7 +213,7 @@ curl "http://127.0.0.1:8080/v1beta/models/<gemini 模型别名>:generateContent"
 **Embeddings**：
 
 ```bash
-curl http://127.0.0.1:8080/v1/embeddings -H "Authorization: Bearer $FG_CALLER_KEY" -H "Content-Type: application/json" -d '{"model":"qwen3-embedding-0.6b","input":["会话到期判断","token 格式"]}'
+curl http://127.0.0.1:8080/v1/embeddings -H "Authorization: Bearer $FG_CALLER_KEY" -H "Content-Type: application/json" -d '{"model":"qwen3-embedding","input":["会话到期判断","token 格式"]}'
 ```
 
 ⚠️ embedding 端点使用独立的 `credential_ref`（本仓为 `EMBEDDING_API_KEY`）。本地 Ollama 不校验 key，任意非空值即可；变量缺失 ⇒ 500 `credential_missing`。

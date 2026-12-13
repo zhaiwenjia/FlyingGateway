@@ -288,7 +288,7 @@ OpenAI 兼容 embedding。使用**独立**的 `embeddings[]` 路由表，与对�
 curl http://127.0.0.1:8080/v1/embeddings \
   -H "Authorization: Bearer $FG_CALLER_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model": "qwen3-embedding-0.6b", "input": ["会话到期判断", "token 格式"]}'
+  -d '{"model": "qwen3-embedding", "input": ["会话到期判断", "token 格式"]}'
 ```
 
 ### 6.2 响应
