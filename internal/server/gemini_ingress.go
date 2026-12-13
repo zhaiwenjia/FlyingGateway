@@ -543,6 +543,19 @@ func copyForwardHeaders(dst, src http.Header) {
 		switch strings.ToLower(k) {
 		case "authorization", "x-api-key", "api-key", geminiAPIKeyHeader, "host", "content-length":
 			continue
+		// ⚠️【修复 2026-12-13】`Accept-Encoding` 必须剥掉，不能转发给上游。
+		// 【现象】客户端带 `Accept-Encoding: gzip` 时，非流式响应**没有**
+		//   `X-Gateway-Cost-CNY` 头、body 也没有 `usage.cost_yuan`；同一 body
+		//   用不带该头的 curl 请求则两者都有（实测 200 + 0.000040）。
+		// 【根因】Go 的 http.Transport 只在**自己**添加该头时才透明解压；头由
+		//   调用方带来 ⇒ resp.Body 是压缩字节 ⇒ usageOfBody 解析失败 ⇒
+		//   nativeCost 认为没有用量 ⇒ 整段成本注入被跳过（头与 body 一起消失）。
+		// 【为什么这么修】剥掉后 Transport 自行协商 gzip 并透明解压，网关拿到
+		//   明文 body；带宽由「网关↔上游」这一段承担，换取计费链路完整。
+		// 【不修会怎样】httpx / requests / 浏览器这条链路的调用方费用全部落不到
+		//   usage_records（实测造成 29% 调用按本地费率兜底，账目失真）。
+		case "accept-encoding":
+			continue
 		}
 		if isIdentityHeader(k) {
 			continue
