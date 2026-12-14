@@ -180,6 +180,132 @@
       "credential_ref": "QWEN_API_KEY",
       "timeout_s": 600,
       "priority": 0
+    },
+    {
+      "name": "gemini-4-carbon",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-4-carbon",
+      "upstream_model": "gemini-4-carbon",
+      "provider_name": "gemini",
+      "protocol": "gemini",
+      "context_window": 1048576,
+      "max_output_tokens": 32768,
+      "capabilities": {
+        "supports_tools": true,
+        "supports_stream": true,
+        "supports_vision": true
+      },
+      "credential_ref": "GEMINI_API_KEY",
+      "timeout_s": 600,
+      "priority": 0
+    },
+    {
+      "name": "Claude-Sonnet-5.5",
+      "base_url": "https://llmapi.paratera.com/v1",
+      "model": "Claude-Sonnet-5.5",
+      "upstream_model": "Claude-Sonnet-5.5",
+      "provider_name": "anthropic",
+      "protocol": "messages",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "capabilities": {
+        "supports_tools": true,
+        "supports_stream": true,
+        "supports_vision": true
+      },
+      "credential_ref": "PARATERA_API_KEY",
+      "timeout_s": 600,
+      "priority": 0
+    },
+    {
+      "name": "gemini-4-hydrogen",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-4-hydrogen",
+      "upstream_model": "gemini-4-hydrogen",
+      "provider_name": "gemini",
+      "protocol": "gemini",
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "capabilities": {
+        "supports_tools": true,
+        "supports_stream": true,
+        "supports_vision": true
+      },
+      "credential_ref": "GEMINI_API_KEY",
+      "timeout_s": 600,
+      "priority": 0
+    },
+    {
+      "name": "gemini-4-neon",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-4-neon",
+      "upstream_model": "gemini-4-neon",
+      "provider_name": "gemini",
+      "protocol": "gemini",
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "capabilities": {
+        "supports_tools": true,
+        "supports_stream": true,
+        "supports_vision": true
+      },
+      "credential_ref": "GEMINI_API_KEY",
+      "timeout_s": 600,
+      "priority": 0
+    },
+    {
+      "name": "Claude-Opus-5.5",
+      "base_url": "https://llmapi.paratera.com/v1",
+      "model": "Claude-Opus-5.5",
+      "upstream_model": "Claude-Opus-5.5",
+      "provider_name": "anthropic",
+      "protocol": "messages",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "capabilities": {
+        "supports_tools": true,
+        "supports_stream": true,
+        "supports_vision": true
+      },
+      "credential_ref": "PARATERA_API_KEY",
+      "timeout_s": 600,
+      "priority": 0
+    },
+    {
+      "name": "AWS-Claude-Opus-4.7",
+      "base_url": "https://llmapi.paratera.com/v1",
+      "model": "AWS-Claude-Opus-4.7",
+      "upstream_model": "AWS-Claude-Opus-4.7",
+      "provider_name": "anthropic",
+      "protocol": "messages",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "capabilities": {
+        "supports_tools": true,
+        "supports_stream": true,
+        "supports_vision": true
+      },
+      "credential_ref": "PARATERA_API_KEY",
+      "timeout_s": 600,
+      "priority": 0
+    },
+    {
+      "name": "Kimi-K3.1-Pro",
+      "base_url": "https://llmapi.paratera.com/v1",
+      "model": "Kimi-K3.1-Pro",
+      "upstream_model": "Kimi-K3.1-Pro",
+      "provider_name": "moonshot",
+      "protocol": "responses",
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "capabilities": {
+        "supports_tools": true,
+        "supports_stream": true,
+        "supports_vision": true
+      },
+      "credential_ref": "PARATERA_API_KEY",
+      "timeout_s": 600,
+      "priority": 0
     }
   ],
   "embeddings": [
@@ -212,7 +338,14 @@
           "Zhipu/GLM-5.3",
           "Xiaomi/MiMo-V2.6-Pro",
           "MiniMax/MiniMax-M4",
-          "Qwen/Qwen4-Max"
+          "Qwen/Qwen4-Max",
+          "gemini-4-carbon",
+          "Claude-Sonnet-5.5",
+          "gemini-4-hydrogen",
+          "gemini-4-neon",
+          "Claude-Opus-5.5",
+          "AWS-Claude-Opus-4.7",
+          "Kimi-K3.1-Pro"
         ],
         "endpoints": [
           "Qwen/Qwen3.8-Flash",
@@ -224,7 +357,14 @@
           "Zhipu/GLM-5.3",
           "Xiaomi/MiMo-V2.6-Pro",
           "MiniMax/MiniMax-M4",
-          "Qwen/Qwen4-Max"
+          "Qwen/Qwen4-Max",
+          "gemini-4-carbon",
+          "Claude-Sonnet-5.5",
+          "gemini-4-hydrogen",
+          "gemini-4-neon",
+          "Claude-Opus-5.5",
+          "AWS-Claude-Opus-4.7",
+          "Kimi-K3.1-Pro"
         ]
       },
       "concurrency_limit": 16
