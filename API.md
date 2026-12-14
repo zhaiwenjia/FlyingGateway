@@ -631,7 +631,18 @@ Prometheus 文本暴露格式 0.0.4：
 Content-Type: text/plain; version=0.0.4; charset=utf-8
 ```
 
-指标：`gateway_requests_total`、`gateway_cancelled_total`、`gateway_tokens_total`、`gateway_cache_tokens_total`、`gateway_cancel_detected_latency_seconds`、`gateway_usage_missing_rate`、`gateway_endpoint_breaker_state`。标签与含义见 [ARCHITECTURE.md](ARCHITECTURE.md) 10.1。
+指标：`gateway_requests_total`、`gateway_cancelled_total`、`gateway_tokens_total`、`gateway_cache_tokens_total`、`gateway_cancel_detected_latency_seconds`、`gateway_ttft_seconds`、`gateway_nonstream_duration_seconds`、`gateway_usage_missing_rate`、`gateway_endpoint_breaker_state`。标签与含义见 [ARCHITECTURE.md](ARCHITECTURE.md) 10.1。
+
+两条延迟直方图都以 `provider` / `model` 为标签，**分开命名、不混算**：
+
+- `gateway_ttft_seconds`：首帧转发耗时（TTFT）。起点为请求到达网关、终点为第一帧成功
+  写出并 flush，**只有流式且首帧确实转发成功的请求**才产生样本（非流式与首帧前失败 /
+  取消的请求不计入）。对应 span 属性 `gateway.ttft_ms`（毫秒）。
+- `gateway_nonstream_duration_seconds`：**非流式**响应的端到端耗时。起点为请求到达网关、
+  终点为完整响应写出；走流式转发路径的请求、以及未走到执行收口的请求（如入口即拒的 404）
+  不产生样本。
+
+口径与业界对照见 `docs/20261214-TTFT观测-调研-业界记录口径.md`。
 
 ### 11.5 POST /admin/reload
 

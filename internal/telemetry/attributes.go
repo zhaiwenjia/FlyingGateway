@@ -65,6 +65,14 @@ const (
 	AttrGatewayCacheWriteTokens = "gateway.cache_write_tokens"
 	AttrGatewayUsageEstimated   = "gateway.usage_estimated"
 
+	// AttrGatewayTTFTMs 是「请求到达网关 → 第一帧成功转发给客户端」的耗时（毫秒）。
+	// 语义对齐 OTel `gen_ai.server.time_to_first_token`（Histogram、单位 s、
+	// "Includes queue time and the prefill phase"），但按本仓规则记在 gateway.* 自定义
+	// 命名空间（gen_ai.* 是封闭语义命名空间），单位沿用本仓毫秒惯例（同 detected_latency_ms）。
+	// ⚠️ 口径有意偏离 OTel：OTel 只算 "for successful responses"，本仓**首帧转发成功即计
+	// 样本**，此后流内失败 / 取消不回溯删除 —— 见 docs/20261214-TTFT观测-调研-业界记录口径.md 3.1。
+	AttrGatewayTTFTMs = "gateway.ttft_ms"
+
 	// 取消四件套（统一 SDD 6.3）。
 	AttrGatewayCancelReason            = "gateway.cancel.reason"
 	AttrGatewayCancelDetectedLatency   = "gateway.cancel.detected_latency_ms"
@@ -89,6 +97,12 @@ const (
 	MetricCancelled             = "gateway.cancelled"               // 标签：reason
 	MetricTokens                = "gateway.tokens"                  // 标签：direction（input / output）
 	MetricCancelDetectedLatency = "gateway.cancel.detected_latency" // 直方图
+	// MetricTTFT 是首帧转发耗时直方图（标签 provider / model；毫秒入、秒出）。
+	MetricTTFT = "gateway.ttft"
+	// MetricNonStreamDuration 是**非流式**请求端到端耗时直方图（请求到达网关 →
+	// 完整响应写出；标签 provider / model；毫秒入、秒出）。与 gateway.ttft 分开命名、
+	// 不混算：流式请求的总时长不进本指标（流式看 TTFT + span 起止）。
+	MetricNonStreamDuration = "gateway.nonstream_duration"
 	// MetricUsageMissingRate 是 usage 缺失率指标（统一 SDD 2.3 域④）。
 	MetricUsageMissingRate = "gateway.usage_missing_rate"
 )

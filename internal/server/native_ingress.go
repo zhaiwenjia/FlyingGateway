@@ -433,6 +433,7 @@ func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *exe
 // 不修会怎样：上游失败在可观测面上被记成正常完成，失败率统计永远偏低。
 func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *http.Response,
 	ep *registry.Endpoint, f nativeFlavor, start time.Time) *core.ErrorDetail {
+	h.markStreamed() // 走了流式转发路径 ⇒ 本请求不进非流式总时长指标
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "text/event-stream")
 	}
@@ -504,6 +505,10 @@ func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *ht
 						// 每转发一帧都要记数：SC-4 断言「取消点前已转发帧」，取消后必须为 0。
 						h.noteFrameForwarded(int64((len(line)+1)/2), afterCancel)
 						forwarded = true
+						// TTFT：第一帧**成功写出并 flush**给客户端 —— 这是调用方实际看见
+						// 首字的时刻（起点是入口 startTime，含网关侧排队/取凭据）。
+						// noteTTFT 幂等，后续帧调用是 no-op。
+						h.noteTTFT(time.Since(start))
 					}
 				}
 			}
@@ -618,7 +623,34 @@ func (s *Server) finishNative(span *telemetry.Span, h *execHandle, ep *registry.
 	h.markUpstreamClosed()
 	s.recordUpstreamUsage(h, ep, model, caller, u, start)
 	s.observeNative(ep, model, u, result)
+	// TTFT 统一在收口点落观测面（span 属性 + 指标）：finishNative 是两条原生入口
+	//（native 与 gemini）流式 / 非流式所有出口的唯一汇聚点，非流式请求没有样本、
+	// 这里直接返回。
+	s.applyTTFT(span, ep, model, h)
+	// 非流式端到端耗时（gateway.nonstream_duration）：只统计没走流式转发路径的请求 ——
+	// 走过的已有 TTFT 与 span 起止，再记一遍总时长会把两种形态混进同一个直方图。
+	// start 是入口 startTime ⇒ 含鉴权 / 预算 / 限流 / 上游往返 / 响应写出全程。
+	if !h.usedStreamPath() {
+		// 微秒换算成毫秒（与 TTFT 同一精度口径，避免一处整毫秒截断、一处留小数）。
+		s.metrics.ObserveNonStreamDuration(ep.ProviderName, model,
+			float64(time.Since(start).Microseconds())/1000)
+	}
 	s.endNativeSpan(span, h, detail)
+}
+
+// applyTTFT 落首帧转发耗时：span 属性 gateway.ttft_ms + 指标 gateway.ttft
+// （标签 provider / model，与 gateway_requests_total 同维度可对齐）。
+// 语义对齐 OTel gen_ai.server.time_to_first_token，口径有意偏离处见
+// docs/20261214-TTFT观测-调研-业界记录口径.md 3.1（首帧转发成功即计样本）。
+func (s *Server) applyTTFT(span *telemetry.Span, ep *registry.Endpoint, model string, h *execHandle) {
+	ms, ok := h.ttftMs()
+	if !ok {
+		return
+	}
+	if span != nil {
+		span.SetAttr(telemetry.AttrGatewayTTFTMs, ms)
+	}
+	s.metrics.ObserveTTFT(ep.ProviderName, model, ms)
 }
 
 // nativeCost 取本次调用的费用（唯一取数口：响应头、响应体与计费日志同源同值）。

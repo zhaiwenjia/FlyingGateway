@@ -84,7 +84,6 @@ func usageCostOf(t *testing.T, raw string, path ...string) string {
 	return s
 }
 
-
 // TestResponsesNonStreamCostSurvivesGzipAccept 钉住 2026-12-13 实测缺陷：
 //
 //	【现象】客户端带 `Accept-Encoding: gzip` 时，非流式响应**没有**

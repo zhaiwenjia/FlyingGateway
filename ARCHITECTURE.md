@@ -369,6 +369,8 @@ Redis 只外置**计数**：Lua 原子扣减、`TIME` 统一时钟；故障 fail
 | `gateway_tokens_total` | counter | `direction`（input / output） |
 | `gateway_cache_tokens_total` | counter | `phase`（read / write） |
 | `gateway_cancel_detected_latency_seconds` | histogram | 断连检测到收口的延迟 |
+| `gateway_ttft_seconds` | histogram | 首帧转发耗时 TTFT：`provider` / `model`（与 `gateway_requests_total` 同维度）。起点=请求到达网关，终点=第一帧成功写出并 flush；**仅流式且首帧转发成功才计样本**（非流式、首帧前失败/取消 ⇒ 无样本）。毫秒入、秒出 |
+| `gateway_nonstream_duration_seconds` | histogram | **非流式**响应的端到端耗时：`provider` / `model`。起点=请求到达网关，终点=完整响应写出；走流式转发路径、或未走到执行收口（入口即拒）的请求不计。与 TTFT 分开命名、不混算。毫秒入、秒出 |
 | `gateway_usage_missing_rate` | gauge | usage 缺失 / 估算比例（0–1） |
 | `gateway_endpoint_breaker_state` | gauge | 每端点：closed=0 / half_open=1 / open=2 |
 
