@@ -202,6 +202,25 @@ func TestNativeNonStreamDuration(t *testing.T) {
 	}
 }
 
+// TestNativeStreamFlagUpstreamErrorCountsAsNonStream 钉住归类口径：**按响应形态、
+// 不按请求体 stream 标志** —— stream=true 但上游直接回 500，网关写出的是一次性 JSON
+// 错误响应（没进 copyNativeStream）⇒ 记进非流式总时长、不记 TTFT。
+// 判别力：若改按请求体标志归类（这类请求漏记）⇒ count = 0 ⇒ 本用例红。
+func TestNativeStreamFlagUpstreamErrorCountsAsNonStream(t *testing.T) {
+	env := newNativeEnv(t, []epSpec{responsesEP("")})
+	env.up.setResponse(500, `{"error":{"message":"boom"}}`)
+	resp, body := env.post("/v1/responses", `{"model":"gpt-alias","input":"hi","stream":true}`, nil)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("状态码期望 500，实际 %d（%s）", resp.StatusCode, body)
+	}
+	if got := env.metrics.NonStreamDurationCount("openai", "gpt-alias"); got != 1 {
+		t.Fatalf("stream=true + 上游 500 的非流式响应样本数 = %d，期望 1", got)
+	}
+	if got := env.metrics.TTFTCount("openai", "gpt-alias"); got != 0 {
+		t.Fatalf("没进流式转发路径却记了 TTFT（%d 条），期望 0", got)
+	}
+}
+
 // TestNativeNonStreamNoTTFT（恒真侧对照）：非流式请求**不得**产生 TTFT 样本 ——
 // 没有 token 流，任何「无条件打点」或「拿总时长冒充 TTFT」的实现都会让 count = 1
 // ⇒ 本用例红。它与 TestNativeStreamRecordsTTFT 成对，构成第 22 条要的两个样本。

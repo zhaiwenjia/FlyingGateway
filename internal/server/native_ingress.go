@@ -631,8 +631,9 @@ func (s *Server) finishNative(span *telemetry.Span, h *execHandle, ep *registry.
 	// 走过的已有 TTFT 与 span 起止，再记一遍总时长会把两种形态混进同一个直方图。
 	// start 是入口 startTime ⇒ 含鉴权 / 预算 / 限流 / 上游往返 / 响应写出全程。
 	if !h.usedStreamPath() {
+		// 微秒换算成毫秒（与 TTFT 同一精度口径，避免一处整毫秒截断、一处留小数）。
 		s.metrics.ObserveNonStreamDuration(ep.ProviderName, model,
-			float64(time.Since(start).Milliseconds()))
+			float64(time.Since(start).Microseconds())/1000)
 	}
 	s.endNativeSpan(span, h, detail)
 }
