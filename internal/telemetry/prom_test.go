@@ -87,6 +87,73 @@ func TestPromHistogramCumulative(t *testing.T) {
 	}
 }
 
+// TestPromTTFTHistogram 钉住 TTFT 直方图渲染：内存独立计数 ⇒ Prometheus 累计桶、
+// 毫秒入秒出、标签 provider/model 逐字保留。
+// 样本：openai|gpt-alias = 150ms / 300ms / 12000ms；gemini|gemini-2.5-pro = 40ms。
+// 错误实现对照：①独立计数当累计输出 ⇒ le="0.5" 行是 1 而非 2 ⇒ 红；
+// ②忘除 1000 ⇒ sum=12450 而非 12.45 ⇒ 红；③丢标签 ⇒ 整块缺失 ⇒ 红。
+func TestPromTTFTHistogram(t *testing.T) {
+	m := NewMetrics()
+	m.ObserveTTFT("openai", "gpt-alias", 150)
+	m.ObserveTTFT("openai", "gpt-alias", 300)
+	m.ObserveTTFT("openai", "gpt-alias", 12000)
+	m.ObserveTTFT("gemini", "gemini-2.5-pro", 40)
+	var b strings.Builder
+	m.WritePrometheus(&b)
+	out := b.String()
+	want := map[string]string{
+		"# TYPE gateway_ttft_seconds histogram":                                             "TYPE 行",
+		`gateway_ttft_seconds_bucket{provider="openai",model="gpt-alias",le="0.1"} 0`:       "le=0.1 桶（150ms 落 0.25 桶）",
+		`gateway_ttft_seconds_bucket{provider="openai",model="gpt-alias",le="0.25"} 1`:      "le=0.25 累计",
+		`gateway_ttft_seconds_bucket{provider="openai",model="gpt-alias",le="0.5"} 2`:       "le=0.5 累计（150+300）",
+		`gateway_ttft_seconds_bucket{provider="openai",model="gpt-alias",le="10"} 2`:        "le=10 累计（12s 落 +Inf）",
+		`gateway_ttft_seconds_bucket{provider="openai",model="gpt-alias",le="+Inf"} 3`:      "+Inf 累计",
+		`gateway_ttft_seconds_sum{provider="openai",model="gpt-alias"} 12.45`:               "sum 换算成秒",
+		`gateway_ttft_seconds_count{provider="openai",model="gpt-alias"} 3`:                 "count",
+		`gateway_ttft_seconds_bucket{provider="gemini",model="gemini-2.5-pro",le="0.05"} 1`: "另一组标签独立成块",
+		`gateway_ttft_seconds_count{provider="gemini",model="gemini-2.5-pro"} 1`:            "另一组标签 count",
+	}
+	for line, name := range want {
+		if !strings.Contains(out, line) {
+			t.Fatalf("缺 %s（期望 %q）：\n%s", name, line, out)
+		}
+	}
+}
+
+// TestPromTTFTBucketBounds 钉住分桶边界逐字换算自 OTel 对
+// gen_ai.server.time_to_first_token 推荐的 ExplicitBucketBoundaries（秒 ×1000）：
+// 1ms ⇒ le=0.001 桶；11000ms ⇒ 超 10000 上界 ⇒ 只进 +Inf。
+// 错误实现对照：沿用断连检测的 latencyBoundsMs（最小 100ms）⇒ le=0.001 行为 0 ⇒ 红。
+func TestPromTTFTBucketBounds(t *testing.T) {
+	m := NewMetrics()
+	m.ObserveTTFT("p", "fast", 1)
+	m.ObserveTTFT("p", "slow", 11000)
+	var b strings.Builder
+	m.WritePrometheus(&b)
+	out := b.String()
+	want := map[string]string{
+		`gateway_ttft_seconds_bucket{provider="p",model="fast",le="0.001"} 1`: "1ms 落最小桶",
+		`gateway_ttft_seconds_bucket{provider="p",model="slow",le="0.001"} 0`: "慢样本不在最小桶",
+		`gateway_ttft_seconds_bucket{provider="p",model="slow",le="10"} 0`:    "11s 超 10s 上界",
+		`gateway_ttft_seconds_bucket{provider="p",model="slow",le="+Inf"} 1`:  "11s 落 +Inf",
+	}
+	for line, name := range want {
+		if !strings.Contains(out, line) {
+			t.Fatalf("缺 %s（期望 %q）：\n%s", name, line, out)
+		}
+	}
+}
+
+// TestPromTTFTEmptyOmitsBlock 没有样本时整块不渲染（与 cancel 直方图同约定）。
+func TestPromTTFTEmptyOmitsBlock(t *testing.T) {
+	m := NewMetrics()
+	var b strings.Builder
+	m.WritePrometheus(&b)
+	if strings.Contains(b.String(), "gateway_ttft_seconds") {
+		t.Fatalf("零样本却渲染了 TTFT 块：\n%s", b.String())
+	}
+}
+
 // TestPromLabelEscaping label 值转义（\ 、" 、换行）——错误实现对照：不转义 ⇒ 断言红。
 func TestPromLabelEscaping(t *testing.T) {
 	m := NewMetrics()

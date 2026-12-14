@@ -39,11 +39,14 @@ func messagesEP(base string) epSpec {
 }
 
 // nativeEnv 是原生入口的测试环境（真实 TCP 监听 + 真实 HTTP 假上游）。
+// export / metrics 暴露观测出口，供 TTFT 等用例断言 span 属性与指标。
 type nativeEnv struct {
-	t    *testing.T
-	up   *geminiFakeUpstream
-	srv  *Server
-	http *httptest.Server
+	t       *testing.T
+	up      *geminiFakeUpstream
+	srv     *Server
+	http    *httptest.Server
+	export  *telemetry.InMemoryExporter
+	metrics *telemetry.Metrics
 }
 
 func newNativeEnv(t *testing.T, eps []epSpec) *nativeEnv {
@@ -57,9 +60,11 @@ func newNativeEnv(t *testing.T, eps []epSpec) *nativeEnv {
 		eps[i].base = upSrv.URL
 	}
 	reg := writeRegistry(t, eps, nil)
+	exp := &telemetry.InMemoryExporter{}
+	met := telemetry.NewMetrics()
 	srv, err := New(Options{
-		Registry: reg, Tracer: telemetry.NewTracer(&telemetry.InMemoryExporter{}),
-		Metrics: telemetry.NewMetrics(), AllowLoopbackEgress: true, AllowAnonymous: true, // 测试脚手架显式开放模式（2026-12-10 起生产默认强制鉴权）。
+		Registry: reg, Tracer: telemetry.NewTracer(exp),
+		Metrics: met, AllowLoopbackEgress: true, AllowAnonymous: true, // 测试脚手架显式开放模式（2026-12-10 起生产默认强制鉴权）。
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -67,7 +72,7 @@ func newNativeEnv(t *testing.T, eps []epSpec) *nativeEnv {
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return &nativeEnv{t: t, up: up, srv: srv, http: ts}
+	return &nativeEnv{t: t, up: up, srv: srv, http: ts, export: exp, metrics: met}
 }
 
 func (e *nativeEnv) post(path, body string, hdr map[string]string) (*http.Response, string) {
@@ -87,6 +92,97 @@ func (e *nativeEnv) post(path, body string, hdr map[string]string) (*http.Respon
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return resp, string(b)
+}
+
+// ---- TTFT（首帧转发耗时，gateway.ttft / gateway.ttft_ms）----
+
+// TestNativeStreamRecordsTTFT 钉住两个原生入口（/v1/responses 与 /v1/messages）的
+// TTFT 采集：流式请求第一帧**成功转发给客户端**后必须各记一条样本 ——
+// span 带 gateway.ttft_ms、指标 gateway_ttft_seconds_count = 1。
+//
+// 判别力（恒假侧）：实现漏打点（或打点没汇进 finishNative 这个唯一收口点）
+// ⇒ count = 0、span 缺属性 ⇒ 本用例红。
+func TestNativeStreamRecordsTTFT(t *testing.T) {
+	cases := []struct {
+		name     string
+		ep       epSpec
+		path     string
+		body     string
+		provider string
+		model    string // 客户端别名：与 gateway_requests_total 的 model 标签同源
+		stream   []string
+	}{
+		{
+			name: "responses", ep: responsesEP(""), path: "/v1/responses",
+			body:     `{"model":"gpt-alias","input":"hi","stream":true}`,
+			provider: "openai", model: "gpt-alias",
+			stream: []string{
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+			},
+		},
+		{
+			name: "messages", ep: messagesEP(""), path: "/v1/messages",
+			body:     `{"model":"claude-alias","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			provider: "anthropic", model: "claude-alias",
+			stream: []string{
+				"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newNativeEnv(t, []epSpec{tc.ep})
+			env.up.setStream(tc.stream)
+
+			resp, body := env.post(tc.path, tc.body, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("状态码期望 200，实际 %d（%s）", resp.StatusCode, body)
+			}
+			if got := env.metrics.TTFTCount(tc.provider, tc.model); got != 1 {
+				t.Fatalf("gateway.ttft 样本数 = %d，期望 1（provider=%s model=%s）", got, tc.provider, tc.model)
+			}
+			var b strings.Builder
+			env.metrics.WritePrometheus(&b)
+			want := "gateway_ttft_seconds_count{provider=\"" + tc.provider + "\",model=\"" + tc.model + "\"} 1"
+			if !strings.Contains(b.String(), want) {
+				t.Fatalf("/metrics 缺 %q：\n%s", want, b.String())
+			}
+			spans := env.export.Spans()
+			if len(spans) == 0 {
+				t.Fatal("没有导出 span")
+			}
+			v, ok := spans[len(spans)-1].Attributes[telemetry.AttrGatewayTTFTMs]
+			if !ok {
+				t.Fatalf("span 缺 gateway.ttft_ms：%v", spans[len(spans)-1].Attributes)
+			}
+			if ms, ok := v.(float64); !ok || ms < 0 {
+				t.Fatalf("gateway.ttft_ms = %v，期望 >= 0 的毫秒值", v)
+			}
+		})
+	}
+}
+
+// TestNativeNonStreamNoTTFT（恒真侧对照）：非流式请求**不得**产生 TTFT 样本 ——
+// 没有 token 流，任何「无条件打点」或「拿总时长冒充 TTFT」的实现都会让 count = 1
+// ⇒ 本用例红。它与 TestNativeStreamRecordsTTFT 成对，构成第 22 条要的两个样本。
+func TestNativeNonStreamNoTTFT(t *testing.T) {
+	env := newNativeEnv(t, []epSpec{responsesEP("")})
+	resp, body := env.post("/v1/responses", `{"model":"gpt-alias","input":"hi"}`, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("状态码期望 200，实际 %d（%s）", resp.StatusCode, body)
+	}
+	if got := env.metrics.TTFTCount("openai", "gpt-alias"); got != 0 {
+		t.Fatalf("非流式请求产生 %d 条 TTFT 样本，期望 0", got)
+	}
+	spans := env.export.Spans()
+	if len(spans) == 0 {
+		t.Fatal("没有导出 span")
+	}
+	if v, ok := spans[len(spans)-1].Attributes[telemetry.AttrGatewayTTFTMs]; ok {
+		t.Fatalf("非流式 span 不该有 gateway.ttft_ms，实际 %v", v)
+	}
 }
 
 // TestNativeResponsesPassthrough 验收 1-3：路径、model 改写、自定义字段保真、响应逐字。

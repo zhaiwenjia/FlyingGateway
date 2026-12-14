@@ -126,11 +126,14 @@ func (f *geminiFakeUpstream) lastBody() []byte {
 }
 
 // geminiEnv 是 Gemini 入口的测试环境（真实 TCP 监听 + 真实 HTTP 假上游）。
+// export / metrics 暴露观测出口，供 TTFT 等用例断言 span 属性与指标。
 type geminiEnv struct {
-	t    *testing.T
-	up   *geminiFakeUpstream
-	srv  *Server
-	http *httptest.Server
+	t       *testing.T
+	up      *geminiFakeUpstream
+	srv     *Server
+	http    *httptest.Server
+	export  *telemetry.InMemoryExporter
+	metrics *telemetry.Metrics
 }
 
 // geminiUpstreamBody 是默认的非流式上游响应（含 usageMetadata，供 usage 抽取对账）。
@@ -154,10 +157,12 @@ func newGeminiEnv(t *testing.T, eps func(base string) []epSpec, tweak func(o *Op
 	upSrv := httptest.NewServer(up)
 	t.Cleanup(upSrv.Close)
 	reg := writeRegistry(t, eps(upSrv.URL), nil)
+	exp := &telemetry.InMemoryExporter{}
+	met := telemetry.NewMetrics()
 	opts := Options{
 		Registry:            reg,
-		Tracer:              telemetry.NewTracer(&telemetry.InMemoryExporter{}),
-		Metrics:             telemetry.NewMetrics(),
+		Tracer:              telemetry.NewTracer(exp),
+		Metrics:             met,
 		AllowLoopbackEgress: true,
 		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
 		// 测试脚手架显式开放模式（2026-12-10 起生产默认强制鉴权）。
@@ -172,7 +177,7 @@ func newGeminiEnv(t *testing.T, eps func(base string) []epSpec, tweak func(o *Op
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return &geminiEnv{t: t, up: up, srv: srv, http: ts}
+	return &geminiEnv{t: t, up: up, srv: srv, http: ts, export: exp, metrics: met}
 }
 
 // post 发一次请求并读完响应体。
@@ -193,6 +198,64 @@ func (e *geminiEnv) post(path, body string, hdr map[string]string) (*http.Respon
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return resp, string(b)
+}
+
+// ---- TTFT（首帧转发耗时，gateway.ttft / gateway.ttft_ms）----
+
+// TestGeminiStreamRecordsTTFT 钉住第三个入口（/v1beta ...:streamGenerateContent）的
+// TTFT 采集：流式第一帧成功转发后必须记一条样本（provider=gemini、model=客户端别名）。
+// 判别力（恒假侧）：漏打点 ⇒ count = 0 ⇒ 本用例红。
+func TestGeminiStreamRecordsTTFT(t *testing.T) {
+	env := newGeminiEnv(t, func(base string) []epSpec { return []epSpec{geminiEP(base)} }, nil)
+	env.up.setStream([]string{
+		"data: " + `{"candidates":[{"content":{"parts":[{"text":"a"}]}}]}` + "\n\n",
+		"data: " + `{"candidates":[{"content":{"parts":[{"text":"b"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":9}}` + "\n\n",
+	})
+
+	resp, body := env.post("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", `{"contents":[]}`, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("状态码期望 200，实际 %d（%s）", resp.StatusCode, body)
+	}
+	if got := env.metrics.TTFTCount("gemini", "gemini-2.5-pro"); got != 1 {
+		t.Fatalf("gateway.ttft 样本数 = %d，期望 1（provider=gemini model=gemini-2.5-pro）", got)
+	}
+	var b strings.Builder
+	env.metrics.WritePrometheus(&b)
+	want := "gateway_ttft_seconds_count{provider=\"gemini\",model=\"gemini-2.5-pro\"} 1"
+	if !strings.Contains(b.String(), want) {
+		t.Fatalf("/metrics 缺 %q：\n%s", want, b.String())
+	}
+	spans := env.export.Spans()
+	if len(spans) == 0 {
+		t.Fatal("没有导出 span")
+	}
+	v, ok := spans[len(spans)-1].Attributes[telemetry.AttrGatewayTTFTMs]
+	if !ok {
+		t.Fatalf("span 缺 gateway.ttft_ms：%v", spans[len(spans)-1].Attributes)
+	}
+	if ms, ok := v.(float64); !ok || ms < 0 {
+		t.Fatalf("gateway.ttft_ms = %v，期望 >= 0 的毫秒值", v)
+	}
+}
+
+// TestGeminiNonStreamNoTTFT（恒真侧对照）：非流式 generateContent 不得产生 TTFT 样本，
+// 与 TestGeminiStreamRecordsTTFT 成对互证（第 22 条：恒真 / 恒假两个样本都要有）。
+func TestGeminiNonStreamNoTTFT(t *testing.T) {
+	env := newGeminiEnv(t, func(base string) []epSpec { return []epSpec{geminiEP(base)} }, nil)
+	resp, body := env.post("/v1beta/models/gemini-2.5-pro:generateContent", `{"contents":[]}`, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("状态码期望 200，实际 %d（%s）", resp.StatusCode, body)
+	}
+	if got := env.metrics.TTFTCount("gemini", "gemini-2.5-pro"); got != 0 {
+		t.Fatalf("非流式请求产生 %d 条 TTFT 样本，期望 0", got)
+	}
+	spans := env.export.Spans()
+	if len(spans) == 0 {
+		t.Fatal("没有导出 span")
+	}
+	if v, ok := spans[len(spans)-1].Attributes[telemetry.AttrGatewayTTFTMs]; ok {
+		t.Fatalf("非流式 span 不该有 gateway.ttft_ms，实际 %v", v)
+	}
 }
 
 // TestParseGeminiIngressPath 钉住跨仓路径契约（NGAS 的 SDK 固定发 /v1beta/models/{model}:{action}）。

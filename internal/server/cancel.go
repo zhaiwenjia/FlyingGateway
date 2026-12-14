@@ -131,6 +131,10 @@ type execHandle struct {
 	framesRead      atomic.Int64
 	framesForwarded atomic.Int64
 	tokensAfter     atomic.Int64
+	// ttftDone / ttftUs：首帧转发耗时（TTFT）。布尔置位 + 微秒存储 —— 帧循环与收口
+	// 可能跨 goroutine 读写 ⇒ 原子；微秒避免 float64 原子读写的对齐与精度麻烦。
+	ttftDone atomic.Bool
+	ttftUs   atomic.Int64
 }
 
 // setExecTarget 登记当前尝试的 provider 与上游模型（延迟窗口按 provider 覆盖取值；
@@ -204,6 +208,23 @@ func (h *execHandle) markUpstreamStarted() { h.started.Store(true) }
 
 // noteFrameRead 记一次上游帧读取（SC-2：取消后不再读取的观测量）。
 func (h *execHandle) noteFrameRead() { h.framesRead.Add(1) }
+
+// noteTTFT 登记「请求到达网关 → 第一帧成功转发给客户端」的耗时。
+// 幂等：CompareAndSwap 保证只有第一次生效 ⇒ 在每一帧后调用也不会把 TTFT 变成
+// 「最后一帧的耗时」；首帧前就失败 / 取消 / 客户端断开的请求不会调用它 ⇒ 无样本。
+func (h *execHandle) noteTTFT(d time.Duration) {
+	if h.ttftDone.CompareAndSwap(false, true) {
+		h.ttftUs.Store(d.Microseconds())
+	}
+}
+
+// ttftMs 返回首帧转发耗时（毫秒）；从未转发过首帧 ⇒ false。
+func (h *execHandle) ttftMs() (float64, bool) {
+	if !h.ttftDone.Load() {
+		return 0, false
+	}
+	return float64(h.ttftUs.Load()) / 1000, true
+}
 
 // beginForward 返回本次转发是否允许，以及这一帧是否属于「取消触发之后」的转发
 // （afterCancel=true ⇒ 交给 noteFrameForwarded 计入 tokens_after_cancel，SC-4）。

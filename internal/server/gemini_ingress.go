@@ -390,6 +390,8 @@ func (s *Server) copyGeminiStream(w http.ResponseWriter, h *execHandle, resp *ht
 				return
 			}
 			flush(w)
+			// TTFT：第一帧成功写出并 flush 给客户端（noteTTFT 幂等，后续帧 no-op）。
+			h.noteTTFT(time.Since(start))
 		}
 		if err != nil {
 			break

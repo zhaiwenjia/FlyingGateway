@@ -111,6 +111,36 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		fmt.Fprintf(w, "gateway_cancel_detected_latency_seconds_count %d\n", m.latencyCount)
 	}
 
+	// ---- gateway_ttft_seconds（histogram，标签 provider/model；毫秒入、秒出）----
+	var ttftKeys []string
+	for k := range m.ttft {
+		ttftKeys = append(ttftKeys, k)
+	}
+	sort.Strings(ttftKeys)
+	if len(ttftKeys) > 0 {
+		fmt.Fprintln(w, "# HELP gateway_ttft_seconds 首帧转发耗时 TTFT（请求到达网关 → 第一帧成功转发；仅流式计样本）。")
+		fmt.Fprintln(w, "# TYPE gateway_ttft_seconds histogram")
+		for _, k := range ttftKeys {
+			parts := strings.SplitN(k, "|", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			h := m.ttft[k]
+			prov, model := quoteLabel(parts[0]), quoteLabel(parts[1])
+			// 内存按上界独立计数 ⇒ 渲染转累计（le 桶含等于），与 cancel 直方图同约定。
+			cum := int64(0)
+			for _, upper := range ttftBoundsMs {
+				cum += h.buckets[upper]
+				fmt.Fprintf(w, "gateway_ttft_seconds_bucket{provider=%s,model=%s,le=%s} %d\n",
+					prov, model, quoteLabel(formatFloat(upper/1000)), cum)
+			}
+			cum += h.buckets[0] // +Inf 桶 = 全部样本
+			fmt.Fprintf(w, "gateway_ttft_seconds_bucket{provider=%s,model=%s,le=\"+Inf\"} %d\n", prov, model, cum)
+			fmt.Fprintf(w, "gateway_ttft_seconds_sum{provider=%s,model=%s} %s\n", prov, model, formatFloat(h.sumMs/1000))
+			fmt.Fprintf(w, "gateway_ttft_seconds_count{provider=%s,model=%s} %d\n", prov, model, h.count)
+		}
+	}
+
 	// ---- gateway_usage_missing_rate（gauge，0-1）----
 	fmt.Fprintln(w, "# HELP gateway_usage_missing_rate usage 缺失率（SDD gateway.usage_missing_rate，0-1）。")
 	fmt.Fprintln(w, "# TYPE gateway_usage_missing_rate gauge")
