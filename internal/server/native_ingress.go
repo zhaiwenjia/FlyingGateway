@@ -433,6 +433,7 @@ func (s *Server) runNativeIngress(w http.ResponseWriter, r *http.Request, h *exe
 // 不修会怎样：上游失败在可观测面上被记成正常完成，失败率统计永远偏低。
 func (s *Server) copyNativeStream(w http.ResponseWriter, h *execHandle, resp *http.Response,
 	ep *registry.Endpoint, f nativeFlavor, start time.Time) *core.ErrorDetail {
+	h.markStreamed() // 走了流式转发路径 ⇒ 本请求不进非流式总时长指标
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "text/event-stream")
 	}
@@ -626,6 +627,13 @@ func (s *Server) finishNative(span *telemetry.Span, h *execHandle, ep *registry.
 	//（native 与 gemini）流式 / 非流式所有出口的唯一汇聚点，非流式请求没有样本、
 	// 这里直接返回。
 	s.applyTTFT(span, ep, model, h)
+	// 非流式端到端耗时（gateway.nonstream_duration）：只统计没走流式转发路径的请求 ——
+	// 走过的已有 TTFT 与 span 起止，再记一遍总时长会把两种形态混进同一个直方图。
+	// start 是入口 startTime ⇒ 含鉴权 / 预算 / 限流 / 上游往返 / 响应写出全程。
+	if !h.usedStreamPath() {
+		s.metrics.ObserveNonStreamDuration(ep.ProviderName, model,
+			float64(time.Since(start).Milliseconds()))
+	}
 	s.endNativeSpan(span, h, detail)
 }
 

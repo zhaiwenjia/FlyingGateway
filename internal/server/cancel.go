@@ -135,6 +135,10 @@ type execHandle struct {
 	// 可能跨 goroutine 读写 ⇒ 原子；微秒避免 float64 原子读写的对齐与精度麻烦。
 	ttftDone atomic.Bool
 	ttftUs   atomic.Int64
+	// streamed：本次执行是否走进了流式转发路径（copyNativeStream / copyGeminiStream）。
+	// 非流式总时长指标只统计**没**走这条路的请求 ⇒ 必须在这里登记，不能靠 stream 请求体
+	// 标志：stream=true 但上游直接回 500 的请求走的是一次性 JSON 响应，属非流式响应。
+	streamed atomic.Bool
 }
 
 // setExecTarget 登记当前尝试的 provider 与上游模型（延迟窗口按 provider 覆盖取值；
@@ -217,6 +221,12 @@ func (h *execHandle) noteTTFT(d time.Duration) {
 		h.ttftUs.Store(d.Microseconds())
 	}
 }
+
+// markStreamed 登记本次执行走了流式转发路径（幂等）。
+func (h *execHandle) markStreamed() { h.streamed.Store(true) }
+
+// usedStreamPath 返回本次执行是否走了流式转发路径。
+func (h *execHandle) usedStreamPath() bool { return h.streamed.Load() }
 
 // ttftMs 返回首帧转发耗时（毫秒）；从未转发过首帧 ⇒ false。
 func (h *execHandle) ttftMs() (float64, bool) {

@@ -154,6 +154,62 @@ func TestPromTTFTEmptyOmitsBlock(t *testing.T) {
 	}
 }
 
+// TestPromNonStreamDurationHistogram 钉住非流式端到端耗时的渲染：独立计数 ⇒ 累计桶、
+// 毫秒入秒出、标签 provider/model，且**与 TTFT 互不串块**（分开命名、不混算）。
+// 样本 1500ms / 300ms / 90000ms ⇒ le=0.5→1、le=2.5→2、le=60→2、+Inf→3、sum=91.8s、count=3。
+// 错误实现对照：①独立计数当累计 ⇒ le=2.5 行是 1 ⇒ 红；②忘除 1000 ⇒ sum=91800 ⇒ 红；
+// ③把样本同时记进 ttft ⇒ 本用例的「不该出现 gateway_ttft_seconds」断言红。
+func TestPromNonStreamDurationHistogram(t *testing.T) {
+	m := NewMetrics()
+	m.ObserveNonStreamDuration("openai", "gpt-alias", 1500)
+	m.ObserveNonStreamDuration("openai", "gpt-alias", 300)
+	m.ObserveNonStreamDuration("openai", "gpt-alias", 90000)
+	var b strings.Builder
+	m.WritePrometheus(&b)
+	out := b.String()
+	want := map[string]string{
+		"# TYPE gateway_nonstream_duration_seconds histogram":                                        "TYPE 行",
+		`gateway_nonstream_duration_seconds_bucket{provider="openai",model="gpt-alias",le="0.5"} 1`:  "le=0.5 累计",
+		`gateway_nonstream_duration_seconds_bucket{provider="openai",model="gpt-alias",le="2.5"} 2`:  "le=2.5 累计（1500ms）",
+		`gateway_nonstream_duration_seconds_bucket{provider="openai",model="gpt-alias",le="60"} 2`:   "le=60 累计（90s 落 +Inf）",
+		`gateway_nonstream_duration_seconds_bucket{provider="openai",model="gpt-alias",le="+Inf"} 3`: "+Inf 累计",
+		`gateway_nonstream_duration_seconds_sum{provider="openai",model="gpt-alias"} 91.8`:           "sum 换算成秒",
+		`gateway_nonstream_duration_seconds_count{provider="openai",model="gpt-alias"} 3`:            "count",
+	}
+	for line, name := range want {
+		if !strings.Contains(out, line) {
+			t.Fatalf("缺 %s（期望 %q）：\n%s", name, line, out)
+		}
+	}
+	if strings.Contains(out, "gateway_ttft_seconds") {
+		t.Fatalf("只记了总时长却渲染出 TTFT 块（两个指标混算了）：\n%s", out)
+	}
+}
+
+// TestPromNonStreamDurationBucketBounds 钉住分桶边界逐字换算自 OTel 对
+// gen_ai.server.request.duration 推荐的 ExplicitBucketBoundaries（秒 ×1000）：
+// 5ms ⇒ 落最小桶 le=0.01；90s ⇒ 超 60s 上界 ⇒ 只进 +Inf。
+// 错误实现对照：沿用 TTFT 的 ttftBoundsMs（上界 10s）⇒ le=60 行为 0 ⇒ 红。
+func TestPromNonStreamDurationBucketBounds(t *testing.T) {
+	m := NewMetrics()
+	m.ObserveNonStreamDuration("p", "fast", 5)
+	m.ObserveNonStreamDuration("p", "slow", 90000)
+	var b strings.Builder
+	m.WritePrometheus(&b)
+	out := b.String()
+	want := map[string]string{
+		`gateway_nonstream_duration_seconds_bucket{provider="p",model="fast",le="0.01"} 1`: "5ms 落最小桶",
+		`gateway_nonstream_duration_seconds_bucket{provider="p",model="slow",le="0.01"} 0`: "慢样本不在最小桶",
+		`gateway_nonstream_duration_seconds_bucket{provider="p",model="slow",le="60"} 0`:   "90s 超 60s 上界",
+		`gateway_nonstream_duration_seconds_bucket{provider="p",model="slow",le="+Inf"} 1`: "90s 落 +Inf",
+	}
+	for line, name := range want {
+		if !strings.Contains(out, line) {
+			t.Fatalf("缺 %s（期望 %q）：\n%s", name, line, out)
+		}
+	}
+}
+
 // TestPromLabelEscaping label 值转义（\ 、" 、换行）——错误实现对照：不转义 ⇒ 断言红。
 func TestPromLabelEscaping(t *testing.T) {
 	m := NewMetrics()

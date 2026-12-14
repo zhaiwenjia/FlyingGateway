@@ -99,6 +99,10 @@ const (
 	MetricCancelDetectedLatency = "gateway.cancel.detected_latency" // 直方图
 	// MetricTTFT 是首帧转发耗时直方图（标签 provider / model；毫秒入、秒出）。
 	MetricTTFT = "gateway.ttft"
+	// MetricNonStreamDuration 是**非流式**请求端到端耗时直方图（请求到达网关 →
+	// 完整响应写出；标签 provider / model；毫秒入、秒出）。与 gateway.ttft 分开命名、
+	// 不混算：流式请求的总时长不进本指标（流式看 TTFT + span 起止）。
+	MetricNonStreamDuration = "gateway.nonstream_duration"
 	// MetricUsageMissingRate 是 usage 缺失率指标（统一 SDD 2.3 域④）。
 	MetricUsageMissingRate = "gateway.usage_missing_rate"
 )

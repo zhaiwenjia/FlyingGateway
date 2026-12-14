@@ -112,33 +112,17 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	}
 
 	// ---- gateway_ttft_seconds（histogram，标签 provider/model；毫秒入、秒出）----
-	var ttftKeys []string
-	for k := range m.ttft {
-		ttftKeys = append(ttftKeys, k)
+	if keys := sortedHistKeys(m.ttft); len(keys) > 0 {
+		writeHistMs(w, "gateway_ttft_seconds",
+			"首帧转发耗时 TTFT（请求到达网关 → 第一帧成功转发；仅流式计样本）。",
+			keys, func(k string) *histMs { return m.ttft[k] }, ttftBoundsMs)
 	}
-	sort.Strings(ttftKeys)
-	if len(ttftKeys) > 0 {
-		fmt.Fprintln(w, "# HELP gateway_ttft_seconds 首帧转发耗时 TTFT（请求到达网关 → 第一帧成功转发；仅流式计样本）。")
-		fmt.Fprintln(w, "# TYPE gateway_ttft_seconds histogram")
-		for _, k := range ttftKeys {
-			parts := strings.SplitN(k, "|", 2)
-			if len(parts) != 2 {
-				continue
-			}
-			h := m.ttft[k]
-			prov, model := quoteLabel(parts[0]), quoteLabel(parts[1])
-			// 内存按上界独立计数 ⇒ 渲染转累计（le 桶含等于），与 cancel 直方图同约定。
-			cum := int64(0)
-			for _, upper := range ttftBoundsMs {
-				cum += h.buckets[upper]
-				fmt.Fprintf(w, "gateway_ttft_seconds_bucket{provider=%s,model=%s,le=%s} %d\n",
-					prov, model, quoteLabel(formatFloat(upper/1000)), cum)
-			}
-			cum += h.buckets[0] // +Inf 桶 = 全部样本
-			fmt.Fprintf(w, "gateway_ttft_seconds_bucket{provider=%s,model=%s,le=\"+Inf\"} %d\n", prov, model, cum)
-			fmt.Fprintf(w, "gateway_ttft_seconds_sum{provider=%s,model=%s} %s\n", prov, model, formatFloat(h.sumMs/1000))
-			fmt.Fprintf(w, "gateway_ttft_seconds_count{provider=%s,model=%s} %d\n", prov, model, h.count)
-		}
+
+	// ---- gateway_nonstream_duration_seconds（histogram，标签 provider/model）----
+	if keys := sortedHistKeys(m.nonStreamDur); len(keys) > 0 {
+		writeHistMs(w, "gateway_nonstream_duration_seconds",
+			"非流式响应的端到端耗时（请求到达网关 → 完整响应写出；走流式转发路径、或未走到执行收口的请求不计）。",
+			keys, func(k string) *histMs { return m.nonStreamDur[k] }, nonStreamDurBoundsMs)
 	}
 
 	// ---- gateway_usage_missing_rate（gauge，0-1）----
@@ -153,6 +137,45 @@ func (m *Metrics) UsageMissingRateLocked() float64 {
 		return 0
 	}
 	return float64(m.usageMissing) / float64(m.usageTotal)
+}
+
+// sortedHistKeys 取标签键（"provider|model"）的排序快照（渲染顺序稳定，可断言）。
+func sortedHistKeys(m map[string]*histMs) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// writeHistMs 渲染一个「毫秒入、秒出」的 Prometheus 直方图：按标签键排序，
+// 内存里的独立上界计数转成 cumulative 桶（le 含等于），sum / count 带同样标签。
+// 与 cancel 直方图同一套约定，差别只在按 provider|model 分块。
+func writeHistMs(w io.Writer, name, help string, keys []string, get func(string) *histMs, bounds []float64) {
+	fmt.Fprintf(w, "# HELP %s %s\n", name, help)
+	fmt.Fprintf(w, "# TYPE %s histogram\n", name)
+	for _, k := range keys {
+		parts := strings.SplitN(k, "|", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		h := get(k)
+		if h == nil {
+			continue
+		}
+		prov, model := quoteLabel(parts[0]), quoteLabel(parts[1])
+		cum := int64(0)
+		for _, upper := range bounds {
+			cum += h.buckets[upper]
+			fmt.Fprintf(w, "%s_bucket{provider=%s,model=%s,le=%s} %d\n",
+				name, prov, model, quoteLabel(formatFloat(upper/1000)), cum)
+		}
+		cum += h.buckets[0] // +Inf 桶 = 全部样本
+		fmt.Fprintf(w, "%s_bucket{provider=%s,model=%s,le=\"+Inf\"} %d\n", name, prov, model, cum)
+		fmt.Fprintf(w, "%s_sum{provider=%s,model=%s} %s\n", name, prov, model, formatFloat(h.sumMs/1000))
+		fmt.Fprintf(w, "%s_count{provider=%s,model=%s} %d\n", name, prov, model, h.count)
+	}
 }
 
 // quoteLabel 按 Prometheus 文本格式转义 label 值并加引号（\ 与 " 与换行转义）。

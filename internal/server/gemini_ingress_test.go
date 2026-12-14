@@ -219,6 +219,10 @@ func TestGeminiStreamRecordsTTFT(t *testing.T) {
 	if got := env.metrics.TTFTCount("gemini", "gemini-2.5-pro"); got != 1 {
 		t.Fatalf("gateway.ttft 样本数 = %d，期望 1（provider=gemini model=gemini-2.5-pro）", got)
 	}
+	// 两个指标分开、不混算：流式请求不得进非流式总时长直方图。
+	if got := env.metrics.NonStreamDurationCount("gemini", "gemini-2.5-pro"); got != 0 {
+		t.Fatalf("流式请求混进了非流式总时长直方图（%d 条），期望 0", got)
+	}
 	var b strings.Builder
 	env.metrics.WritePrometheus(&b)
 	want := "gateway_ttft_seconds_count{provider=\"gemini\",model=\"gemini-2.5-pro\"} 1"
@@ -235,6 +239,23 @@ func TestGeminiStreamRecordsTTFT(t *testing.T) {
 	}
 	if ms, ok := v.(float64); !ok || ms < 0 {
 		t.Fatalf("gateway.ttft_ms = %v，期望 >= 0 的毫秒值", v)
+	}
+}
+
+// TestGeminiNonStreamDuration 钉住第三个入口的非流式端到端耗时采集：
+// generateContent 一次性 JSON 响应必须记一条 gateway.nonstream_duration 样本。
+// 判别力（恒假侧）：漏记 ⇒ count = 0 ⇒ 红。
+func TestGeminiNonStreamDuration(t *testing.T) {
+	env := newGeminiEnv(t, func(base string) []epSpec { return []epSpec{geminiEP(base)} }, nil)
+	resp, body := env.post("/v1beta/models/gemini-2.5-pro:generateContent", `{"contents":[]}`, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("状态码期望 200，实际 %d（%s）", resp.StatusCode, body)
+	}
+	if got := env.metrics.NonStreamDurationCount("gemini", "gemini-2.5-pro"); got != 1 {
+		t.Fatalf("gateway.nonstream_duration 样本数 = %d，期望 1", got)
+	}
+	if got := env.metrics.TTFTCount("gemini", "gemini-2.5-pro"); got != 0 {
+		t.Fatalf("非流式请求混进了 TTFT 直方图（%d 条），期望 0", got)
 	}
 }
 

@@ -357,6 +357,7 @@ func (s *Server) runGeminiIngress(w http.ResponseWriter, r *http.Request, h *exe
 // 除 usageMetadata 上多一个 cost_yuan 字段外逐字转发（见 cost_inject.go 的取舍说明）。
 func (s *Server) copyGeminiStream(w http.ResponseWriter, h *execHandle, resp *http.Response,
 	ep *registry.Endpoint, start time.Time) {
+	h.markStreamed() // 走了流式转发路径 ⇒ 本请求不进非流式总时长指标
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "text/event-stream")
 	}

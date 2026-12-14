@@ -143,6 +143,10 @@ func TestNativeStreamRecordsTTFT(t *testing.T) {
 			if got := env.metrics.TTFTCount(tc.provider, tc.model); got != 1 {
 				t.Fatalf("gateway.ttft 样本数 = %d，期望 1（provider=%s model=%s）", got, tc.provider, tc.model)
 			}
+			// 两个指标分开、不混算：流式请求不得进非流式总时长直方图。
+			if got := env.metrics.NonStreamDurationCount(tc.provider, tc.model); got != 0 {
+				t.Fatalf("流式请求混进了非流式总时长直方图（%d 条），期望 0", got)
+			}
 			var b strings.Builder
 			env.metrics.WritePrometheus(&b)
 			want := "gateway_ttft_seconds_count{provider=\"" + tc.provider + "\",model=\"" + tc.model + "\"} 1"
@@ -161,6 +165,40 @@ func TestNativeStreamRecordsTTFT(t *testing.T) {
 				t.Fatalf("gateway.ttft_ms = %v，期望 >= 0 的毫秒值", v)
 			}
 		})
+	}
+}
+
+// TestNativeNonStreamDuration 钉住非流式端到端耗时采集：一次性 JSON 响应必须记
+// 一条 gateway.nonstream_duration 样本（且不产生 TTFT 样本）。
+// 判别力（恒假侧）：实现漏记 ⇒ count = 0 ⇒ 红。
+// 反向（恒真侧）：入口即拒的请求（未知模型 404）没走到执行收口 ⇒ 两个指标都必须是 0，
+// 若把「任何响应」都记进总时长 ⇒ 这里红。
+func TestNativeNonStreamDuration(t *testing.T) {
+	env := newNativeEnv(t, []epSpec{responsesEP("")})
+	resp, body := env.post("/v1/responses", `{"model":"gpt-alias","input":"hi"}`, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("状态码期望 200，实际 %d（%s）", resp.StatusCode, body)
+	}
+	if got := env.metrics.NonStreamDurationCount("openai", "gpt-alias"); got != 1 {
+		t.Fatalf("gateway.nonstream_duration 样本数 = %d，期望 1", got)
+	}
+	if got := env.metrics.TTFTCount("openai", "gpt-alias"); got != 0 {
+		t.Fatalf("非流式请求混进了 TTFT 直方图（%d 条），期望 0", got)
+	}
+	var b strings.Builder
+	env.metrics.WritePrometheus(&b)
+	want := `gateway_nonstream_duration_seconds_count{provider="openai",model="gpt-alias"} 1`
+	if !strings.Contains(b.String(), want) {
+		t.Fatalf("/metrics 缺 %q：\n%s", want, b.String())
+	}
+
+	// 未走到执行收口的请求（入口即拒）不产生任何样本。
+	resp2, body2 := env.post("/v1/responses", `{"model":"no-such-alias","input":"hi"}`, nil)
+	if resp2.StatusCode != http.StatusNotFound {
+		t.Fatalf("未知模型状态码期望 404，实际 %d（%s）", resp2.StatusCode, body2)
+	}
+	if got := env.metrics.NonStreamDurationCount("openai", "gpt-alias"); got != 1 {
+		t.Fatalf("404 请求污染了总时长样本（现在 %d 条，期望仍是 1）", got)
 	}
 }
 
