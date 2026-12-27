@@ -189,6 +189,7 @@ curl http://127.0.0.1:8080/v1/models -H "Authorization: Bearer $FG_CALLER_KEY"
 | `POST /v1beta/models/{model}:generateContent`               | Gemini 原生；只接受 `protocol: "gemini"` 的端点                   |
 | `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` | Gemini 原生流式                                                     |
 | `POST /v1/embeddings`                                       | OpenAI 兼容 embedding（独立 `embeddings` 路由表）                 |
+| `POST /v1/tools/search` / `POST /v1/tools/fetch`          | DeepSeek Search / Fetch 代理（独立 `tools[]` 路由表，按次计费） |
 
 **Responses**（当前注册表 10 个端点全部是 responses 协议，可直接用）：
 
@@ -217,6 +218,15 @@ curl http://127.0.0.1:8080/v1/embeddings -H "Authorization: Bearer $FG_CALLER_KE
 ```
 
 ⚠️ embedding 端点使用独立的 `credential_ref`（本仓为 `EMBEDDING_API_KEY`）。本地 Ollama 不校验 key，任意非空值即可；变量缺失 ⇒ 500 `credential_missing`。
+
+**工具代理（DeepSeek Search / Fetch）**：
+
+```bash
+curl -i http://127.0.0.1:8080/v1/tools/search -H "Authorization: Bearer $FG_CALLER_KEY" -H "Content-Type: application/json" -d '{"query":"DeepSeek","count":1}'
+curl -i http://127.0.0.1:8080/v1/tools/fetch -H "Authorization: Bearer $FG_CALLER_KEY" -H "Content-Type: application/json" -d '{"url":"https://example.com/"}'
+```
+
+调用方需在 `scope.tools` 显式授权 `["search","fetch"]`（空 = 默认拒绝）；上游凭据复用 FG 已有 `DEEPSEEK_API_KEY`；成功 200 返回 `X-Gateway-Cost-CNY` / `X-Gateway-Cost-Source: estimated`（按 `config/rates.json` 的 `tools[]` 按成功请求计价，5 元/千次 ⇒ `0.005000`；成功但无结果/空正文 ⇒ `0.000000`）。细节见 [API.md](API.md) 14。
 
 **流式**：请求体 `"stream": true`（Gemini 用 `:streamGenerateContent?alt=sse`）。SSE 逐帧转发；收到协议终态事件（`response.completed` / `response.incomplete` / `response.failed` / `message_stop`）即收口，不依赖上游关流。
 

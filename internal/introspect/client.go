@@ -30,9 +30,10 @@ import (
 // ErrUnauthorized 表示 NGAS 拒绝了 FG 的服务令牌（配置问题，不重试）。
 var ErrUnauthorized = errors.New("introspect: service token rejected")
 
-// Scope 是 key 的权限占位（本阶段 models 为空 = 不限制）。
+// Scope 是 key 的权限占位（models 为空 = 不限制；tools 可选，空 = FG 默认拒绝工具）。
 type Scope struct {
 	Models []string `json:"models"`
+	Tools  []string `json:"tools"`
 }
 
 // Result 是一次验证的结论。

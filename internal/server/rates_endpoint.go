@@ -58,6 +58,35 @@ func rateItemOf(rate *cost.ModelRate) rateItem {
 	}
 }
 
+// toolRateItem 是 /v1/rates 下发的工具按次费率项（2026-12-27，additive）。
+type toolRateItem struct {
+	Tool              string  `json:"tool"`
+	Provider          string  `json:"provider"`
+	Unit              string  `json:"unit"`
+	PriceCNYPer1000   float64 `json:"price_cny_per_1000"`
+	CostCNYPerSuccess string  `json:"cost_cny_per_success"`
+	Currency          string  `json:"currency"`
+	PriceSource       string  `json:"price_source"`
+	SnapshotDate      string  `json:"snapshot_date"`
+}
+
+// toolRateItemOf 把工具费率行换算成下发形状（成本字符串固定 6 位小数）。
+func toolRateItemOf(rate *cost.ToolRate) toolRateItem {
+	if rate == nil {
+		return toolRateItem{}
+	}
+	return toolRateItem{
+		Tool:              rate.Tool,
+		Provider:          rate.Provider,
+		Unit:              rate.Unit,
+		PriceCNYPer1000:   rate.PriceCNYPer1000,
+		CostCNYPerSuccess: formatCostYuan(rate.PerSuccessYuan6()),
+		Currency:          rate.Currency,
+		PriceSource:       rate.PriceSource,
+		SnapshotDate:      rate.SnapshotDate,
+	}
+}
+
 // handleRates 下发整张费率表（GET /v1/rates）。
 //
 // ⚠️ 费率表未加载时回 200 + 空列表（不是 500）：agent 侧据此判断
@@ -72,16 +101,21 @@ func (s *Server) handleRates(w http.ResponseWriter, _ *http.Request) {
 		rs = cfg.rates
 	}
 	items := make([]rateItem, 0)
+	tools := make([]toolRateItem, 0)
 	snapshot := ""
 	if rs != nil {
 		snapshot = rs.SnapshotDate
 		for _, row := range rs.List() {
 			items = append(items, rateItemOf(row))
 		}
+		for _, row := range rs.ListTools() {
+			tools = append(tools, toolRateItemOf(row))
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object":        "list",
 		"snapshot_date": snapshot,
 		"models":        items,
+		"tools":         tools,
 	})
 }

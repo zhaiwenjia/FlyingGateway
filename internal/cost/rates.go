@@ -13,6 +13,8 @@ import (
 	"os"
 	"sort"
 	"time"
+
+	"github.com/zhaiwenjia/FlyingGateway/internal/core"
 )
 
 // PriceSource 取值（统一 SDD 5.4.13）：
@@ -21,6 +23,30 @@ const (
 	PriceSourceOfficialCNY = "OfficialCNY"
 	PriceSourceConverted   = "Converted"
 )
+
+// ToolUnitPer1000SuccessRequests 是工具按次费率的唯一合法计费单位：
+// 元 / 1,000 次成功请求（与 DeepSeek 官方价目口径一致，显式声明、⛔ 不设默认）。
+const ToolUnitPer1000SuccessRequests = "per_1000_success_requests"
+
+// ToolRate 是工具按次计费费率行（2026-12-27，/v1/tools/search|fetch）。
+type ToolRate struct {
+	Tool            string  `json:"tool"`
+	Provider        string  `json:"provider"`
+	Unit            string  `json:"unit"`
+	PriceCNYPer1000 float64 `json:"price_cny_per_1000"`
+	Currency        string  `json:"currency"`
+	PriceSource     string  `json:"price_source"`
+	SnapshotDate    string  `json:"snapshot_date"`
+}
+
+// PerSuccessYuan6 把「元 / 1,000 次成功请求」换算为单次成功成本的定点金额：
+// 5 元/千次 ⇒ 0.005 元 ⇒ 5000（1e-6 元单位）。公式：Yuan6FromFloat(price / 1000)。
+func (r *ToolRate) PerSuccessYuan6() core.Yuan6 {
+	if r == nil {
+		return 0
+	}
+	return core.Yuan6FromFloat(r.PriceCNYPer1000 / 1000)
+}
 
 // PriceTier 是阶梯 / 分档维度（统一 SDD 5.4.13）：
 // MaxInputTokens × MaxOutputTokens 双维度并集，单维度模型只用输入维度（MaxOutputTokens = 0 表示不限）。
@@ -111,7 +137,8 @@ type Rates struct {
 	// SnapshotDate 是整表快照日期。
 	SnapshotDate string
 
-	rows map[string]*ModelRate
+	rows  map[string]*ModelRate
+	tools map[string]*ToolRate
 }
 
 // ExpiredModels 返回限价已过期的模型名（按 PriceValidUntil 与 now 的日期比较）。
@@ -145,6 +172,7 @@ type ratesFile struct {
 	USDToCNY     float64     `json:"usd_to_cny"`
 	SnapshotDate string      `json:"snapshot_date"`
 	Rates        []ModelRate `json:"rates"`
+	Tools        []ToolRate  `json:"tools"`
 }
 
 // LoadRates 加载费率表并做加载期自检（统一 SDD 5.5）：
@@ -168,6 +196,7 @@ func LoadRates(path string) (*Rates, error) {
 		USDToCNY:     doc.USDToCNY,
 		SnapshotDate: doc.SnapshotDate,
 		rows:         make(map[string]*ModelRate, len(doc.Rates)),
+		tools:        make(map[string]*ToolRate, len(doc.Tools)),
 	}
 	for i := range doc.Rates {
 		r := &doc.Rates[i]
@@ -187,6 +216,42 @@ func LoadRates(path string) (*Rates, error) {
 			return nil, fmt.Errorf("cost: 费率表 %s 自检失败：模型 %q 重复定义", path, r.Model)
 		}
 		rs.rows[r.Model] = r
+	}
+	// 工具按次费率（可选；/v1/tools/* 用）。规则显式、⛔ 不静默补默认值。
+	for i := range doc.Tools {
+		tr := &doc.Tools[i]
+		who := fmt.Sprintf("第 %d 行 tools", i+1)
+		if tr.Tool == "" || tr.Provider == "" {
+			return nil, fmt.Errorf("cost: 费率表 %s 自检失败：%s：tool / provider 缺失或为空", path, who)
+		}
+		if tr.Unit != ToolUnitPer1000SuccessRequests {
+			return nil, fmt.Errorf("cost: 费率表 %s 自检失败：%s（%s/%s）的 unit = %q，只允许 %s（显式，不设默认）",
+				path, who, tr.Provider, tr.Tool, tr.Unit, ToolUnitPer1000SuccessRequests)
+		}
+		if tr.PriceCNYPer1000 <= 0 {
+			return nil, fmt.Errorf("cost: 费率表 %s 自检失败：%s（%s/%s）的 price_cny_per_1000 = %v，必须 > 0",
+				path, who, tr.Provider, tr.Tool, tr.PriceCNYPer1000)
+		}
+		if tr.Currency == "" {
+			return nil, fmt.Errorf("cost: 费率表 %s 自检失败：%s（%s/%s）的 currency 缺失", path, who, tr.Provider, tr.Tool)
+		}
+		if tr.PriceSource != PriceSourceOfficialCNY && tr.PriceSource != PriceSourceConverted {
+			return nil, fmt.Errorf("cost: 费率表 %s 自检失败：%s（%s/%s）的 price_source = %q，只允许 %s / %s",
+				path, who, tr.Provider, tr.Tool, tr.PriceSource, PriceSourceOfficialCNY, PriceSourceConverted)
+		}
+		if isDomesticProvider(tr.Provider) && tr.PriceSource != PriceSourceOfficialCNY {
+			return nil, fmt.Errorf("cost: 费率表 %s 自检失败：国内供应商 %s 的工具 %s 的 price_source = %q，必须为 %s",
+				path, tr.Provider, tr.Tool, tr.PriceSource, PriceSourceOfficialCNY)
+		}
+		if _, err := time.Parse("2006-01-02", tr.SnapshotDate); err != nil {
+			return nil, fmt.Errorf("cost: 费率表 %s 自检失败：%s（%s/%s）的 snapshot_date = %q 不是 YYYY-MM-DD",
+				path, who, tr.Provider, tr.Tool, tr.SnapshotDate)
+		}
+		key := tr.Provider + "\x00" + tr.Tool
+		if _, dup := rs.tools[key]; dup {
+			return nil, fmt.Errorf("cost: 费率表 %s 自检失败：工具费率 (%s/%s) 重复定义", path, tr.Provider, tr.Tool)
+		}
+		rs.tools[key] = tr
 	}
 	return rs, nil
 }
@@ -214,6 +279,32 @@ func (rs *Rates) Lookup(model string) *ModelRate {
 		return nil
 	}
 	return rs.rows[model]
+}
+
+// LookupTool 按 (provider, tool) 查工具按次费率；无则 nil（⛔ 不借用相似工具价）。
+func (rs *Rates) LookupTool(provider, tool string) *ToolRate {
+	if rs == nil {
+		return nil
+	}
+	return rs.tools[provider+"\x00"+tool]
+}
+
+// ListTools 返回全部工具费率行（按 tool、provider 升序副本）。
+func (rs *Rates) ListTools() []*ToolRate {
+	if rs == nil {
+		return nil
+	}
+	out := make([]*ToolRate, 0, len(rs.tools))
+	for _, row := range rs.tools {
+		out = append(out, row)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Tool != out[j].Tool {
+			return out[i].Tool < out[j].Tool
+		}
+		return out[i].Provider < out[j].Provider
+	})
+	return out
 }
 
 // isDomesticProvider 判定国内供应商（SDD 5.5 自检清单：DeepSeek / Kimi / 智谱 / Qwen / MiniMax / MiMo）。

@@ -365,9 +365,26 @@
           "Claude-Opus-5.5",
           "AWS-Claude-Opus-4.7",
           "Kimi-K3.1-Pro"
-        ]
+        ],
+        "tools": ["search", "fetch"]
       },
       "concurrency_limit": 16
+    }
+  ],
+  "tools": [
+    {
+      "name": "search",
+      "base_url": "https://api.deepseek.com/v1",
+      "provider_name": "deepseek",
+      "credential_ref": "DEEPSEEK_API_KEY",
+      "timeout_s": 30
+    },
+    {
+      "name": "fetch",
+      "base_url": "https://api.deepseek.com/v1",
+      "provider_name": "deepseek",
+      "credential_ref": "DEEPSEEK_API_KEY",
+      "timeout_s": 60
     }
   ]
 }
