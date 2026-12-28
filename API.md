@@ -26,14 +26,14 @@ Authorization: Bearer <caller key>
 | `Content-Type: application/json` | 请求 | 请求体为 JSON |
 | `X-Client-Request-Id` | 请求 | 可选。本轮唯一标识（不传则网关生成 `gw-…`）；用于 `/v1/cancel` 与冲突判定 |
 | `X-Gateway-Endpoint` | 响应 | 实际命中的端点名（成功与上游错误响应） |
-| `X-Gateway-Cost-CNY` | 响应 | **仅非流式**：本次费用（元，6 位小数字符串） |
-| `X-Gateway-Cost-Source` | 响应 | **仅非流式**：`estimated` / `provider_reported` / `unknown` |
+| `X-Gateway-Cost-CNY` | 响应 | **非流式对话与工具成功响应（HTTP 200）**：本次费用（元，6 位小数字符串） |
+| `X-Gateway-Cost-Source` | 响应 | 同上：`estimated` / `provider_reported` / `unknown` |
 | `Retry-After` | 响应 | 限流 / 过载 / 并发类 429 带（秒）；令牌池 429 通常带最短等待；预算 429 不带 |
 
 ### 1.3 请求体与响应体上限
 
-- 入站请求体：**32 MB**，超出 413 `request_too_large`；
-- 非流式上游响应体：**64 MB**，超出 502 `upstream_response_too_large`（embedding 同样 64 MB）；
+- 入站请求体：对话 / embedding **32 MB**，工具代理 **1 MB**；超出 413 `request_too_large`；
+- 非流式上游响应体：**64 MB**，超出 502 `upstream_response_too_large`（embedding / 工具同样 64 MB）；
 - 流式不设总上限：边读边转。
 
 ### 1.4 模型标识
@@ -60,6 +60,8 @@ Authorization: Bearer <caller key>
 | `POST /v1beta/models/{model}:generateContent` | Gemini 原生（非流式） | ✅ |
 | `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` | Gemini 原生（流式） | ✅ |
 | `POST /v1/embeddings` | OpenAI 兼容 embedding | ✅ |
+| `POST /v1/tools/search` | DeepSeek Search 代理（独立 `tools[]` 路由表） | ✅ |
+| `POST /v1/tools/fetch` | DeepSeek Fetch 代理（独立 `tools[]` 路由表） | ✅ |
 | `GET /v1/models` | 模型别名与能力 | ✅ |
 | `GET /v1/rates` | 费率快照 | ✅ |
 | `GET /v1/limits` | 按模型的并发口径 | ✅ |
@@ -178,7 +180,7 @@ curl http://127.0.0.1:8080/v1/messages \
   }'
 ```
 
-> 当前 `config/gateway.json` 的 10 个端点全部是 `responses` 协议；要用 Messages 入口，需先登记 `protocol: "messages"` 的端点（`base_url` 指向 Anthropic 兼容上游）。
+> 当前 `config/gateway.json` 共 17 个端点（responses 11 个、messages 3 个、gemini 3 个）；Messages / Gemini 入口分别使用已登记的 `protocol: "messages"` / `protocol: "gemini"` 端点。
 
 ### 4.2 非流式响应
 
@@ -350,13 +352,26 @@ Embedding 走鉴权、路由、凭据注入与调用方 usage 记账，但**不�
       "peak_multiplier": 2.0,
       "context_window": 1048576
     }
+  ],
+  "tools": [
+    {
+      "tool": "search",
+      "provider": "deepseek",
+      "unit": "per_1000_success_requests",
+      "price_cny_per_1000": 5.0,
+      "cost_cny_per_success": "0.005000",
+      "currency": "CNY",
+      "price_source": "OfficialCNY",
+      "snapshot_date": "2026-12-27"
+    }
   ]
 }
 ```
 
-- 单价单位：**元 / 1M tokens**；`cache_read_cny_per_mtok` 取显式 / 隐式两档中较高者（预扣要保守）；
+- `models` 的单价单位：**元 / 1M tokens**；`cache_read_cny_per_mtok` 取显式 / 隐式两档中较高者（预扣要保守）；
 - `model` 是费率表里的上游模型名；下游用它反查自己的别名时以 `/v1/models` + 注册表为准；
-- 费率表未装载 ⇒ 200 + 空 `models`（不是 500）。
+- 工具按次费率在 additive 的 `tools[]` 中：单位固定 `per_1000_success_requests`，`cost_cny_per_success` 为 6 位小数字符串（5 元/千次 ⇒ `0.005000`）；
+- 费率表未装载 ⇒ 200 + 空 `models` / `tools`（不是 500）。
 
 ### 7.3 GET /v1/limits
 
@@ -452,9 +467,10 @@ curl http://127.0.0.1:8080/health/readiness
 | 403 | `scope_exceeded` | 模型集 / 端点集 / 调用方预算超限 |
 | 403 | `content_policy` | 护栏正则 / Webhook 命中 |
 | 404 | `model_not_found` | 别名不在注册表（对话或 embedding） |
+| 404 | `tool_not_found` | 工具不在注册表 `tools[]`（仅 `/v1/tools/*`） |
 | 409 | `request_in_flight` | 同 `client_request_id` 已有执行在途 |
 | 409 | `request_cancelled` | 同 id 已进取消终态（保留期内） |
-| 413 | `request_too_large` | 请求体 > 32 MB |
+| 413 | `request_too_large` | 请求体超过上限（对话 32 MB；工具 1 MB） |
 | 429 | `overloaded` | `--max-in-flight` 满 |
 | 429 | `rate_limit` | 全局桶 / 调用方桶 / 端点契约桶 / 端点或调用方并发位 |
 | 429 | `token_pool_exhausted` | 全部自有令牌受限，最短等待 > `--max-token-wait` |
@@ -462,10 +478,14 @@ curl http://127.0.0.1:8080/health/readiness
 | 500 | `credential_unresolved` | `credential_ref` 解析失败 |
 | 500 | `auth_scheme_missing` | 适配器未声明鉴权头（配置错误） |
 | 500 | `internal` | 网关内部错误 |
+| 500 | `tool_rate_missing` | 工具费率未配置（`/v1/tools/*` fail-closed） |
+| 500 | `credential_missing` | 工具 / embedding 的 `credential_ref` 环境变量为空 |
 | 502 | `endpoint_cooling` | 端点熔断冷却中 |
 | 502 | `egress_denied` | 出网目标被拒（内网 / 环回未放行） |
 | 502 | `upstream_read_failed` / `upstream_response_too_large` / `upstream_stream_failed` | 读上游失败 / 超限 / 流内失败事件 |
+| 502 | `tool_invalid_response` / `tool_upstream_error` | 工具上游 200 响应形状不符 / 工具上游调用失败 |
 | 504 | `timeout` | `timeout_s` 到点 |
+| 504 | `upstream_timeout` | 工具上游调用超时（`/v1/tools/*`） |
 
 ### 10.3 三种 error 形状
 
@@ -734,3 +754,70 @@ httpx.post(
 - 响应字段以上游协议为准；网关不承诺「跨协议字段对齐」（例如不把 Responses 的 `status` 翻译成 Messages 的 `stop_reason`）；
 - 唯一新增字段是 `cost_yuan`（非流式在 `usage` / `usageMetadata`，流式在对应 usage 事件里）；老客户端忽略未知字段即可；
 - 未知请求字段的处理：对话入口透传（由上游决定是否接受）；embedding 入口**严格拒绝**（400）。
+
+## 十四、工具代理（POST /v1/tools/search、POST /v1/tools/fetch）
+
+DeepSeek Search / Fetch 原始 JSON API 的薄代理（SDD 003）：网关转发请求并注入 FG 已有 DeepSeek 凭据（注册表 `tools[].credential_ref`），按 FG 费率表工具单价回报成本；不写账本、不缓存、不改写成功响应体。
+
+### 14.1 配置与权限
+
+注册表顶层 `tools[]`（独立路由表）：
+
+```json
+{
+  "tools": [
+    {"name":"search","base_url":"https://api.deepseek.com/v1","provider_name":"deepseek","credential_ref":"DEEPSEEK_API_KEY","timeout_s":30},
+    {"name":"fetch","base_url":"https://api.deepseek.com/v1","provider_name":"deepseek","credential_ref":"DEEPSEEK_API_KEY","timeout_s":60}
+  ]
+}
+```
+
+- `name` 只允许 `search` / `fetch`；上游地址固定为 `{base_url}/tools/{name}`；`rate_limit`（必须登记 `rpm`）/ `concurrency_limit` / `limits_group` 可选；
+- 调用方需在 `scope.tools` 白名单显式授权：`"tools": ["search","fetch"]`。**空 / 缺省 = 默认拒绝**（403 `scope_exceeded`），与 `models` / `endpoints` 的「按轴判空 = 不限制」不同；虚拟 key 通过 introspection 响应中的可选 `scope.tools` 获得工具权限（未返回 ⇒ 拒绝）；
+- 工具按请求治理：调用方并发位、调用方 `rate_limit` 的 rpm 维、工具端点限流组、全局 `max-in-flight`、护栏检查；**不消耗模型 token 预算与 token 桶**。
+
+### 14.2 请求与响应
+
+- 请求体必须是 JSON 对象，上限 **1 MB**（超出 413 `request_too_large`）；原样转发，不解析/改写字段；
+- 超时由注册表 `tools[].timeout_s` 决定（上线配置 Search 30s / Fetch 60s）；
+- 网关不转发调用方任何请求头（尤其 `Authorization`、`Accept-Encoding`）；上游请求只带 `Content-Type: application/json`、`Accept: application/json` 与 `Authorization: Bearer <DEEPSEEK_API_KEY>`；
+- 上游非 2xx：原状态码与响应体透传；429 透传 `Retry-After`；不写成本头；
+- HTTP 200：成功判定与 DeepSeek 官方计费口径一致：
+  - `search`：响应 JSON 的 `results` 为数组且非空 ⇒ 计费；`results: []` ⇒ 成功但成本 0；
+  - `fetch`：响应 JSON 的 `content` 为字符串且去空白后非空 ⇒ 计费；空 / 纯空白 ⇒ 成功但成本 0；
+  - `results` / `content` 缺失、null、类型不符或响应非 JSON ⇒ 502 `tool_invalid_response`，不写成本头；
+- 成功 200 响应头：`X-Gateway-Cost-CNY`（元，6 位小数字符串；5 元/千次 ⇒ `0.005000`；成功但不计费 ⇒ `0.000000`）、`X-Gateway-Cost-Source: estimated`、`X-Gateway-Endpoint: search|fetch`。响应体不改写；
+- 缺工具费率（`GET /v1/rates` 的 `tools` 或 `config/rates.json` 中无对应 `provider/tool`）⇒ 500 `tool_rate_missing`，不调用上游、不消耗任何限流桶 / 并发位。
+
+```bash
+curl -i http://127.0.0.1:8080/v1/tools/search \
+  -H "Authorization: Bearer $FG_CALLER_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"DeepSeek","count":3}'
+
+curl -i http://127.0.0.1:8080/v1/tools/fetch \
+  -H "Authorization: Bearer $FG_CALLER_KEY" -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/"}'
+```
+
+### 14.3 错误码
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 400 | `invalid_request` | 请求体非 JSON 对象 / 读取失败 |
+| 401 | `unauthorized` | 调用方 key 缺失 / 无效 / 过期 |
+| 403 | `scope_exceeded` | `scope.tools` 未授权该工具 |
+| 403 | `content_policy` | 护栏命中 |
+| 403 | `egress_denied` | 上游目标被出网校验拒绝 |
+| 404 | `tool_not_found` | 工具未在注册表 `tools[]` 登记 |
+| 413 | `request_too_large` | 请求体超过 1 MB |
+| 429 | `rate_limit` / `overloaded` | 调用方 / 工具端点限流并发 / 全局过载（带 `Retry-After` 与 `wait`） |
+| 500 | `tool_rate_missing` / `credential_missing` | 工具费率未配置 / `credential_ref` 环境变量为空 |
+| 502 | `tool_invalid_response` | 上游 200 响应 JSON 形状不符合约定 |
+| 502 | `tool_upstream_error` / `egress_dns_failed` / `upstream_response_too_large` | 上游网络失败 / DNS 解析失败 / 响应超 64 MB |
+| 504 | `upstream_timeout` | 工具上游调用超时 |
+
+### 14.4 费率与热加载
+
+`config/rates.json` 顶层 `tools[]` 行：`{tool, provider, unit:"per_1000_success_requests", price_cny_per_1000, currency, price_source, snapshot_date}`；`GET /v1/rates` 额外返回 `tools[]`（含 `cost_cny_per_success` 字符串），供下游按次预扣 / 对账。
+
+热加载：费率 `tools` 与模型费率一起热换；`tools` 的 `base_url` / `provider_name` / `credential_ref` / `timeout_s` 可热更；新增 / 删除工具、变更 `rate_limit` / `concurrency_limit` / `limits_group` 需重启（`POST /admin/reload` 返回 409 + `restart_required`）。

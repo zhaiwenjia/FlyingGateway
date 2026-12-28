@@ -209,7 +209,15 @@ usage 归一以**线上形状优先**（`responses` / `messages` / `gemini`）�
 - **不解析业务字段**：工具定义、思考签名、缓存控制、多模态部件都不做语义校验；
 - **不缓存响应**：没有响应缓存层，重复请求照常打上游；
 - **不改写状态码**：上游非 2xx 原状态与响应体透传（只剥逐跳头与调用方凭据头）；
-- **只做上限保护**：请求体 32 MB、非流响应体 64 MB，超限显式报错。
+- **只做上限保护**：请求体 32 MB（工具代理 1 MB）、非流响应体 64 MB，超限显式报错。
+
+### 5.6 工具代理（POST /v1/tools/search|fetch）
+
+- 独立路由表 `tools[]`（仅 `search` / `fetch`）：固定转发到 `{base_url}/tools/{name}`（DeepSeek 原始 JSON API），注入 `credential_ref` 指向的 FG 已有 DeepSeek 凭据；不新增独立 key，不转发调用方 header。
+- 只做转发与按次成本回报：成功 HTTP 200 由 `toolBillable` 按官方口径判定（search `results` 非空 / fetch `content` 非空），写 `X-Gateway-Cost-CNY` 与 `X-Gateway-Cost-Source: estimated`；200 但未命中计费条件记 0 成本；响应体不改写，不写账本，不落请求/响应全文。
+- 权限与治理：`scope.tools` 白名单**默认拒绝**（空 = 无工具权限；虚拟 key 由 introspection 可选 `scope.tools` 下发）；按请求限流（rpm）与并发位由调用方登记 + 工具端点限流组 + 全局过载闸承担；不消耗模型 token 预算 / token 桶。
+- 失败语义：上游非 2xx 原状态与响应体透传（429 透传 `Retry-After`）；超时 504 `upstream_timeout`；200 响应形状不符 502 `tool_invalid_response`；缺工具费率 500 `tool_rate_missing` 且在消耗任何 limiter 之前 fail-closed。
+- 运行时：工具端点限流组在 `New` 启动期装配；工具增删与 `rate_limit` / `concurrency_limit` / `limits_group` 变更需重启，费率 `tools` 随 `LoadRates` 热换。
 
 ## 六、路由、熔断与资源治理
 
@@ -262,6 +270,7 @@ stateDiagram-v2
 | 调用方并发位 `callers[].concurrency_limit` | 调用方登记 | 在途模型调用 | 429 `rate_limit`（`waiting_for_concurrency`） |
 | 令牌池 | 上游多 key 配额 | 每 key token / 请求 / 并发 | 429 `token_pool_exhausted` |
 | 调用方桶 / 预算 | 调用方登记 | token / 请求 / 累计 token | 429 `rate_limit` / `budget_exceeded`；scope 预算触顶 403 |
+| 工具治理（`/v1/tools/*`） | 调用方 / 工具端点登记 | 请求（rpm）+ 在途并发；⛔ 不消耗 token | 429 `rate_limit` / `overloaded`；`scope.tools` 未授权 403 |
 
 **锚点分离**：限流只认套餐契约（未登记 ⇒ 不限流，⛔ 不造默认值），过载保护只认实测容量。两套数字混用会造出「谁也不知道从哪来的隐藏吞吐天花板」。
 

@@ -738,5 +738,25 @@
       "price_source": "Converted",
       "snapshot_date": "2026-12-14"
     }
+  ],
+  "tools": [
+    {
+      "tool": "search",
+      "provider": "deepseek",
+      "unit": "per_1000_success_requests",
+      "price_cny_per_1000": 5.0,
+      "currency": "CNY",
+      "price_source": "OfficialCNY",
+      "snapshot_date": "2026-12-27"
+    },
+    {
+      "tool": "fetch",
+      "provider": "deepseek",
+      "unit": "per_1000_success_requests",
+      "price_cny_per_1000": 5.0,
+      "currency": "CNY",
+      "price_source": "OfficialCNY",
+      "snapshot_date": "2026-12-27"
+    }
   ]
 }

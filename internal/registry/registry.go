@@ -37,6 +37,12 @@ const (
 	ProtocolGemini    = "gemini"
 )
 
+// 工具端点名（仅这两个；/v1/tools/{name} 入口与上游 path 固定对应）。
+const (
+	ToolSearch = "search"
+	ToolFetch  = "fetch"
+)
+
 // Capabilities 是端点能力标记（统一 SDD 9.1：tools / stream / vision 三项）。
 type Capabilities struct {
 	SupportsTools  bool `json:"supports_tools"`
@@ -153,12 +159,15 @@ type CallerKey struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// CallerScope 是 per-caller scope（R-43：允许的模型集 / 端点集 / token 预算）。
+// CallerScope 是 per-caller scope（R-43：允许的模型集 / 端点集 / 工具集 / token 预算）。
 // 模型集与端点集显式非空且引用已登记对象（⛔ 不设默认全集）；TokenBudget ≥ 0
 // （0 = 不限，超预算按 AC-36 归「超 scope」⇒ 403）。
+// ⚠️ Tools 轴刻意与 Models/Endpoints 的「按轴判空 = 不限制」不同：工具是新增、
+// 按次产生上游费用的能力，空/缺省 = 默认拒绝（fail-closed），非空才按白名单放行。
 type CallerScope struct {
 	Models      []string `json:"models"`
 	Endpoints   []string `json:"endpoints"`
+	Tools       []string `json:"tools,omitempty"`
 	TokenBudget int64    `json:"token_budget,omitempty"`
 }
 
@@ -216,6 +225,8 @@ type Registry struct {
 	byModel     map[string][]*Endpoint // model 别名 → 候选端点（同 endpoints 排序）
 	embeddings  []EmbeddingEndpoint
 	byEmbedding map[string]*EmbeddingEndpoint
+	tools       []ToolEndpoint
+	byTool      map[string]*ToolEndpoint
 	rrCounter   atomic.Uint64 // round_robin 轮转计数（显式计数器驱动，⛔ 不掺随机 / 时间）
 }
 
@@ -224,6 +235,7 @@ type fileWire struct {
 	Strategy             string                `json:"strategy"`
 	Endpoints            []Endpoint            `json:"endpoints"`
 	Embeddings           []EmbeddingEndpoint   `json:"embeddings"`
+	Tools                []ToolEndpoint        `json:"tools"`
 	Callers              []Caller              `json:"callers"`
 	CredentialRateLimits []CredentialRateLimit `json:"credential_rate_limits"`
 	VirtualKeys          *VirtualKeys          `json:"virtual_keys,omitempty"`
@@ -241,6 +253,20 @@ type EmbeddingEndpoint struct {
 	TimeoutS      float64 `json:"timeout_s"`
 }
 
+// ToolEndpoint 是 /v1/tools/search|fetch 的独立路由表（DeepSeek Search/Fetch 代理）：
+// base_url 作为前缀，handler 固定拼 /tools/{name}；key 只存来源引用；
+// rate_limit 按请求维度（必须登记 rpm）；concurrency_limit / limits_group 与端点同口径。
+type ToolEndpoint struct {
+	Name             string     `json:"name"`
+	BaseURL          string     `json:"base_url"`
+	ProviderName     string     `json:"provider_name"`
+	CredentialRef    string     `json:"credential_ref"`
+	TimeoutS         float64    `json:"timeout_s"`
+	RateLimit        *RateLimit `json:"rate_limit,omitempty"`
+	ConcurrencyLimit int64      `json:"concurrency_limit,omitempty"`
+	LimitsGroup      string     `json:"limits_group,omitempty"`
+}
+
 // ErrModelNotFound 是「模型不在注册表内」的哨兵错误（可 errors.Is 判定）。
 var ErrModelNotFound = errors.New("registry: 模型不在注册表内")
 
@@ -255,6 +281,15 @@ func (e *ModelNotFoundError) Error() string {
 
 // Unwrap 让 errors.Is 命中 ErrModelNotFound。
 func (e *ModelNotFoundError) Unwrap() error { return ErrModelNotFound }
+
+// ToolNotFoundError 是工具不在注册表内的类型化错误（上层映射 404 tool_not_found）。
+type ToolNotFoundError struct {
+	Name string
+}
+
+func (e *ToolNotFoundError) Error() string {
+	return fmt.Sprintf("tool_not_found: 工具 %q 不在注册表", e.Name)
+}
 
 // Load 加载端点注册表并做启动期自检（统一 SDD 9.2 结构与校验规则）：
 //   - 未知字段拒绝（顶层 / 端点 / capabilities 三层，DisallowUnknownFields）；
@@ -294,6 +329,8 @@ func Load(path string) (*Registry, error) {
 		byModel:     make(map[string][]*Endpoint, len(doc.Endpoints)),
 		embeddings:  make([]EmbeddingEndpoint, 0, len(doc.Embeddings)),
 		byEmbedding: make(map[string]*EmbeddingEndpoint, len(doc.Embeddings)),
+		tools:       make([]ToolEndpoint, 0, len(doc.Tools)),
+		byTool:      make(map[string]*ToolEndpoint, len(doc.Tools)),
 	}
 
 	if doc.VirtualKeys != nil {
@@ -332,6 +369,47 @@ func Load(path string) (*Registry, error) {
 		r.embeddings = append(r.embeddings, ep)
 		epCopy := ep
 		r.byEmbedding[ep.Model] = &epCopy
+	}
+
+	// 工具路由表（可选）：name 仅 search / fetch 且唯一；确定性按 name 排序。
+	toolSet := make(map[string]bool, len(doc.Tools))
+	for i := range doc.Tools {
+		tp := doc.Tools[i]
+		if err := validateToolEndpoint(path, i+1, tp); err != nil {
+			return nil, err
+		}
+		if toolSet[tp.Name] {
+			return nil, fmt.Errorf("registry: 配置 %s 自检失败：工具名 %q 重复", path, tp.Name)
+		}
+		toolSet[tp.Name] = true
+		r.tools = append(r.tools, tp)
+	}
+	sort.Slice(r.tools, func(i, j int) bool { return r.tools[i].Name < r.tools[j].Name })
+	for i := range r.tools {
+		cp := r.tools[i]
+		r.byTool[cp.Name] = &cp
+	}
+	// 工具 limits_group 一致性（同组共享一份计数 ⇒ 声明必须逐字一致）
+	type toolLimitDecl struct {
+		rl  *RateLimit
+		con int64
+	}
+	toolGroupDecl := make(map[string]toolLimitDecl, len(doc.Tools))
+	for _, tp := range doc.Tools {
+		key := tp.LimitsGroup
+		if key == "" {
+			continue
+		}
+		d := toolLimitDecl{rl: tp.RateLimit, con: tp.ConcurrencyLimit}
+		if prev, ok := toolGroupDecl[key]; ok {
+			sameRL := (prev.rl == nil && d.rl == nil) ||
+				(prev.rl != nil && d.rl != nil && *prev.rl == *d.rl)
+			if !sameRL || prev.con != d.con {
+				return nil, fmt.Errorf("registry: 配置 %s 自检失败：工具 limits_group %q 内配额声明不一致（工具 %q 与先前声明不同；同组共享一份计数，声明必须逐字一致）", path, key, tp.Name)
+			}
+			continue
+		}
+		toolGroupDecl[key] = d
 	}
 
 	// 配额共享组一致性：同组（limits_group 相同）各端点的配额声明必须逐字一致 ——
@@ -416,6 +494,11 @@ func Load(path string) (*Registry, error) {
 			for _, n := range cl.Scope.Endpoints {
 				if !seen[n] {
 					return nil, fmt.Errorf("registry: 配置 %s 自检失败：%s（%s）：scope.endpoints 引用不存在的端点 %q", path, who, cl.Name, n)
+				}
+			}
+			for _, t := range cl.Scope.Tools {
+				if !toolSet[t] {
+					return nil, fmt.Errorf("registry: 配置 %s 自检失败：%s（%s）：scope.tools 引用不存在的工具 %q", path, who, cl.Name, t)
 				}
 			}
 			if cl.RateLimit != nil {
@@ -639,6 +722,63 @@ func (r *Registry) ListEmbeddings() []EmbeddingEndpoint {
 	out := make([]EmbeddingEndpoint, len(r.embeddings))
 	copy(out, r.embeddings)
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// validateToolEndpoint 校验工具路由表的一行（search / fetch）。
+func validateToolEndpoint(path string, ordinal int, tp ToolEndpoint) error {
+	prefix := fmt.Sprintf("registry: 配置 %s 自检失败：第 %d 个工具端点", path, ordinal)
+	for _, f := range []struct {
+		name, value string
+	}{
+		{"name", tp.Name}, {"base_url", tp.BaseURL}, {"provider_name", tp.ProviderName},
+		{"credential_ref", tp.CredentialRef},
+	} {
+		if f.value == "" {
+			return fmt.Errorf("%s：%s 缺失或为空（⛔ 不用默认值静默补齐）", prefix, f.name)
+		}
+	}
+	if tp.Name != ToolSearch && tp.Name != ToolFetch {
+		return fmt.Errorf("%s：工具 name = %q 非法（只允许 %s / %s）", prefix, tp.Name, ToolSearch, ToolFetch)
+	}
+	if strings.HasPrefix(tp.CredentialRef, "sk-") {
+		return fmt.Errorf("%s：credential_ref 疑似明文密钥（⛔ 只存来源引用）", prefix)
+	}
+	if !strings.Contains(tp.BaseURL, "://") {
+		return fmt.Errorf("%s：base_url %q 须形如 scheme://host[/path]", prefix, tp.BaseURL)
+	}
+	if tp.TimeoutS <= 0 {
+		return fmt.Errorf("%s：%s 的 timeout_s = %v 必须为正", prefix, tp.Name, tp.TimeoutS)
+	}
+	if tp.ConcurrencyLimit < 0 {
+		return fmt.Errorf("%s：%s 的 concurrency_limit = %d 不得为负（0 = 不限）", prefix, tp.Name, tp.ConcurrencyLimit)
+	}
+	if tp.RateLimit != nil {
+		if err := validateRateLimitShape(path, fmt.Sprintf("工具 %q 的 rate_limit", tp.Name),
+			tp.RateLimit.TPM, tp.RateLimit.RPM, tp.RateLimit.BurstS); err != nil {
+			return err
+		}
+		if tp.RateLimit.RPM <= 0 {
+			return fmt.Errorf("%s：%s 的 rate_limit.rpm = %v 必须为正（按请求工具不消耗 token 维，⛔ 不静默接受无效登记）", prefix, tp.Name, tp.RateLimit.RPM)
+		}
+	}
+	return nil
+}
+
+// LookupTool 按工具名取路由（未登记 ⇒ *ToolNotFoundError）。返回副本。
+func (r *Registry) LookupTool(name string) (*ToolEndpoint, error) {
+	tp, ok := r.byTool[name]
+	if !ok {
+		return nil, &ToolNotFoundError{Name: name}
+	}
+	out := *tp
+	return &out, nil
+}
+
+// ListTools 返回工具路由表全量（确定性按 name 升序副本）。
+func (r *Registry) ListTools() []ToolEndpoint {
+	out := make([]ToolEndpoint, len(r.tools))
+	copy(out, r.tools)
 	return out
 }
 

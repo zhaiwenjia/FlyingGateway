@@ -142,6 +142,9 @@ type Server struct {
 	maxInFlight int64
 	inFlight    atomic.Int64
 
+	// toolGroups 是工具端点限流组（键 = 工具 limits_group 或工具名；按请求治理：并发位 + RPM 桶）。
+	toolGroups map[string]*limitGroup
+
 	// breakers 是端点熔断器（键 = 端点名，统一 SDD 7.3 三态；注册表每端点一个）。
 	breakers map[string]*EndpointBreaker
 
@@ -267,6 +270,31 @@ func New(opts Options) (*Server, error) {
 		}
 		s.limitGroups[key] = g
 	}
+	// 工具端点限流组（/v1/tools/*，按请求治理：1 请求 + 0 token + 并发位）。
+	// 与模型端点限流组分开存放（共享存储前缀 fg:rl:tool:），避免工具与模型同名 key 互相污染。
+	s.toolGroups = make(map[string]*limitGroup)
+	for _, tp := range opts.Registry.ListTools() {
+		if tp.RateLimit == nil && tp.ConcurrencyLimit <= 0 {
+			continue
+		}
+		key := tp.LimitsGroup
+		if key == "" {
+			key = tp.Name
+		}
+		if _, ok := s.toolGroups[key]; ok {
+			continue // 同组声明经 registry 一致性校验，首个即代表
+		}
+		g := &limitGroup{maxInFlight: tp.ConcurrencyLimit}
+		if tp.RateLimit != nil {
+			if opts.Share != nil {
+				g.buckets = policy.NewSharedRateLimitBuckets(opts.Share, "fg:rl:tool:"+key, onShareError,
+					tp.RateLimit.TPM, tp.RateLimit.RPM, tp.RateLimit.BurstS)
+			} else {
+				g.buckets = policy.NewRateLimitBuckets(tp.RateLimit.TPM, tp.RateLimit.RPM, tp.RateLimit.BurstS)
+			}
+		}
+		s.toolGroups[key] = g
+	}
 	// 上游令牌池契约配额（多 key：per_key 每 key 一份桶 / shared 全池共享 / key_limits 逐 key 覆盖）。
 	// key_ref 环境变量未设置 ⇒ 启动报错（⛔ 不静默忽略登记）。
 	poolLim := make(map[string]*poolLimits, len(opts.Registry.CredentialRateLimits))
@@ -346,6 +374,9 @@ func (s *Server) Handler() http.Handler {
 	// 见 gemini_ingress.go 的路径契约说明。
 	mux.HandleFunc("POST /v1beta/models/{rest...}", s.callers.wrap(s.handleGeminiIngress))
 	mux.HandleFunc("POST /v1/embeddings", s.callers.wrap(s.handleEmbeddings))
+	// 工具代理（2026-12-27，SDD 003）：DeepSeek Search / Fetch；caller 鉴权 + scope.tools。
+	mux.HandleFunc("POST /v1/tools/search", s.callers.wrap(s.handleToolSearch))
+	mux.HandleFunc("POST /v1/tools/fetch", s.callers.wrap(s.handleToolFetch))
 	mux.HandleFunc("GET /v1/models", s.callers.wrap(s.handleModels))
 	// 费率下发（2026-11-30）：下游据此算「预扣最坏情况」。只读、与计价同源。
 	mux.HandleFunc("GET /v1/rates", s.callers.wrap(s.handleRates))
@@ -698,6 +729,40 @@ func restartRequiredDiffs(oldReg, newReg *registry.Registry) []string {
 		}
 		if !reflect.DeepEqual(oep.Breaker, nep.Breaker) {
 			rr = append(rr, "端点 "+name+" 的 breaker")
+		}
+	}
+	// 工具：增删 / 限流组件变更需重启；base_url / timeout_s / credential_ref / provider_name 可热更。
+	oldTools := map[string]registry.ToolEndpoint{}
+	for _, tp := range oldReg.ListTools() {
+		oldTools[tp.Name] = tp
+	}
+	newTools := map[string]registry.ToolEndpoint{}
+	for _, tp := range newReg.ListTools() {
+		newTools[tp.Name] = tp
+	}
+	for name := range newTools {
+		if _, ok := oldTools[name]; !ok {
+			rr = append(rr, "新增工具 "+name)
+		}
+	}
+	for name := range oldTools {
+		if _, ok := newTools[name]; !ok {
+			rr = append(rr, "删除工具 "+name)
+		}
+	}
+	for name, ntp := range newTools {
+		otp, ok := oldTools[name]
+		if !ok {
+			continue
+		}
+		if !reflect.DeepEqual(otp.RateLimit, ntp.RateLimit) {
+			rr = append(rr, "工具 "+name+" 的 rate_limit")
+		}
+		if otp.ConcurrencyLimit != ntp.ConcurrencyLimit {
+			rr = append(rr, "工具 "+name+" 的 concurrency_limit")
+		}
+		if otp.LimitsGroup != ntp.LimitsGroup {
+			rr = append(rr, "工具 "+name+" 的 limits_group")
 		}
 	}
 	if !reflect.DeepEqual(oldReg.CredentialRateLimits, newReg.CredentialRateLimits) {

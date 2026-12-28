@@ -254,7 +254,7 @@ func (c *callerAuth) introspectVirtual(ctx context.Context, key string) (*caller
 	}
 	return &callerEntry{
 		name:  "user:" + res.UserID,
-		scope: registry.CallerScope{Models: res.Scope.Models},
+		scope: registry.CallerScope{Models: res.Scope.Models, Tools: res.Scope.Tools},
 	}, ""
 }
 
@@ -320,6 +320,20 @@ func (e *callerEntry) scopeCheck(model, endpoint string, est int64) string {
 		if err := e.budget.Allow(e.name, est); err != nil {
 			return fmt.Sprintf("token budget exceeded: %s", err.Error())
 		}
+	}
+	return ""
+}
+
+// scopeCheckTool 是工具权限闸（/v1/tools/search|fetch）：
+// scope.tools 白名单严格匹配，空/缺省 ⇒ 默认拒绝（fail-closed）——与 models/endpoints
+// 的「按轴判空 = 不限制」刻意不同：工具是新增、按次产生上游费用的能力，配置遗漏不得自动开放。
+// 工具不消耗模型 token 预算，故此处不调用 e.budget。
+func (e *callerEntry) scopeCheckTool(tool string) string {
+	if !slices.Contains(e.scope.Tools, tool) {
+		if len(e.scope.Tools) == 0 {
+			return fmt.Sprintf("tool out of scope: %s (allowed: none)", tool)
+		}
+		return fmt.Sprintf("tool out of scope: %s (allowed: %s)", tool, strings.Join(e.scope.Tools, ", "))
 	}
 	return ""
 }

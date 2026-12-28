@@ -90,7 +90,7 @@ FlyingGateway/
 │   └── version/                 版本载体（-ldflags 注入点）
 ├── config/
 │   ├── gateway.example.json     端点注册表样例
-│   ├── gateway.json             本仓正式注册表（当前 6 家供应商 / 10 个端点 + 1 个 embedding）
+│   ├── gateway.json             本仓正式注册表（当前 17 个端点 + 1 个 embedding）
 │   └── rates.json               费率表（费用计量唯一数据源）
 ```
 
@@ -130,7 +130,7 @@ systemd / 容器部署把同样的键值放进 `Environment=` / `-e` / 编排 se
 ### 5.3 配置
 
 - `config/gateway.example.json` —— 注册表样例（字段逐条见 6.3）；
-- `config/gateway.json` —— 本仓正式注册表（当前 6 家供应商 / 10 个端点 + 1 个 embedding）；
+- `config/gateway.json` —— 本仓正式注册表（当前 17 个端点 + 1 个 embedding）；
 - `config/rates.json` —— 费率表（每模型各类 token 的绝对单价，费用计量唯一数据源）。
 
 ### 5.4 启动与后台驻留
@@ -189,8 +189,9 @@ curl http://127.0.0.1:8080/v1/models -H "Authorization: Bearer $FG_CALLER_KEY"
 | `POST /v1beta/models/{model}:generateContent`               | Gemini 原生；只接受 `protocol: "gemini"` 的端点                   |
 | `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` | Gemini 原生流式                                                     |
 | `POST /v1/embeddings`                                       | OpenAI 兼容 embedding（独立 `embeddings` 路由表）                 |
+| `POST /v1/tools/search` / `POST /v1/tools/fetch`          | DeepSeek Search / Fetch 代理（独立 `tools[]` 路由表，按次计费） |
 
-**Responses**（当前注册表 10 个端点全部是 responses 协议，可直接用）：
+**Responses**（当前注册表 17 个端点中 11 个是 responses 协议，可直接用；另有 3 个 messages、3 个 gemini）：
 
 ```bash
 curl http://127.0.0.1:8080/v1/responses -H "Authorization: Bearer $FG_CALLER_KEY" -H "Content-Type: application/json" -d '{"model":"DeepSeek/DeepSeek-V4.1-Flash","input":"你好","stream":false}'
@@ -217,6 +218,15 @@ curl http://127.0.0.1:8080/v1/embeddings -H "Authorization: Bearer $FG_CALLER_KE
 ```
 
 ⚠️ embedding 端点使用独立的 `credential_ref`（本仓为 `EMBEDDING_API_KEY`）。本地 Ollama 不校验 key，任意非空值即可；变量缺失 ⇒ 500 `credential_missing`。
+
+**工具代理（DeepSeek Search / Fetch）**：
+
+```bash
+curl -i http://127.0.0.1:8080/v1/tools/search -H "Authorization: Bearer $FG_CALLER_KEY" -H "Content-Type: application/json" -d '{"query":"DeepSeek","count":1}'
+curl -i http://127.0.0.1:8080/v1/tools/fetch -H "Authorization: Bearer $FG_CALLER_KEY" -H "Content-Type: application/json" -d '{"url":"https://example.com/"}'
+```
+
+调用方需在 `scope.tools` 显式授权 `["search","fetch"]`（空 = 默认拒绝）；上游凭据复用 FG 已有 `DEEPSEEK_API_KEY`；成功 200 返回 `X-Gateway-Cost-CNY` / `X-Gateway-Cost-Source: estimated`（按 `config/rates.json` 的 `tools[]` 按成功请求计价，5 元/千次 ⇒ `0.005000`；成功但无结果/空正文 ⇒ `0.000000`）。细节见 [API.md](API.md) 14。
 
 **流式**：请求体 `"stream": true`（Gemini 用 `:streamGenerateContent?alt=sse`）。SSE 逐帧转发；收到协议终态事件（`response.completed` / `response.incomplete` / `response.failed` / `message_stop`）即收口，不依赖上游关流。
 
@@ -568,7 +578,7 @@ CI（`.github/workflows/ci.yml`）只在 **PR 到 main** 时触发，且只在 `
 
 ## 试用与反馈
 
-测试是不完整的，这点说在前面：代码识别 11 个 `provider_name` 取值（openai / anthropic / deepseek / moonshot / zhipu / qwen / minimax / xiaomi / xai / gemini / ollama），但本仓正式注册表只登记了 **responses 协议 6 家 / 10 个端点** + 1 个 embedding；Messages 与 Gemini 入口有单元与集成测试，是否打通取决于部署方是否登记对应协议的端点。Kimi / moonshot 已于 2026-12-09 从正式注册表下线。
+测试是不完整的，这点说在前面：代码识别 11 个 `provider_name` 取值（openai / anthropic / deepseek / moonshot / zhipu / qwen / minimax / xiaomi / xai / gemini / ollama），本仓正式注册表登记了 **17 个端点**（responses 11 个、messages 3 个、gemini 3 个）+ 1 个 embedding；Messages 与 Gemini 入口已有登记端点（是否打通取决于部署方是否登记对应协议的端点）。Kimi 曾于 2026-12-09 下线，2026-12-15 经 paratera 以 `Moonshot/Kimi-K3.1-Pro` 重新登记。
 
 usage 归一有真实样本钉住：`internal/usage/testdata/real/` 收录 16 份真实录制 / 厂商公开响应样本（Anthropic 缓存命中与写入、OpenAI Responses、Azure OpenAI Chat、Gemini、DeepSeek、Kimi、智谱、Qwen、MiniMax、MiMo、Grok、Ollama），口径与样本出入逐条写在同目录 `README.md`。
 
