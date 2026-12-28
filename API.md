@@ -180,7 +180,7 @@ curl http://127.0.0.1:8080/v1/messages \
   }'
 ```
 
-> 当前 `config/gateway.json` 的 10 个端点全部是 `responses` 协议；要用 Messages 入口，需先登记 `protocol: "messages"` 的端点（`base_url` 指向 Anthropic 兼容上游）。
+> 当前 `config/gateway.json` 共 17 个端点（responses 11 个、messages 3 个、gemini 3 个）；Messages / Gemini 入口分别使用已登记的 `protocol: "messages"` / `protocol: "gemini"` 端点。
 
 ### 4.2 非流式响应
 

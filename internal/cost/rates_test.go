@@ -130,14 +130,17 @@ func TestLoadRatesReconcileAnthropic(t *testing.T) {
 	}
 }
 
-// TestLoadRatesReconcileGemini 对账 5.4.4 Gemini 四模型逐字 + 三行限价有效期（price_valid_until）。
+// TestLoadRatesReconcileGemini 对账 Gemini 四模型逐字 + 限价有效期（price_valid_until）。
+// 2026-12-14 配置快照（PR #45，config/rates.json snapshot_date 2026-12-14）：gemini-4-carbon /
+// gemini-4-argon 输入 28、输出 140、缓存读 1.4，price_valid_until 清空；gemini-4-hydrogen 与
+// gemini-3.8-flash 不变。2026-12-28 按配置实数同步断言（原 5.4.4 旧价 14/70/0.7 已被 PR #45 覆盖）。
 // 手动复核：export PATH="/opt/homebrew/bin:$PATH" && go test ./internal/cost/ -run TestLoadRatesReconcileGemini -v
 func TestLoadRatesReconcileGemini(t *testing.T) {
 	rs := loadTestRates(t)
 	want := map[string][3]float64{
-		// {输入, 输出（含 thinking）, 缓存读取}（5.4.4 逐字）
-		"gemini-4-carbon":   {14.0000, 70.0000, 0.7000},
-		"gemini-4-argon":    {14.0000, 70.0000, 0.7000},
+		// {输入, 输出（含 thinking）, 缓存读取}（config/rates.json 2026-12-14 快照）
+		"gemini-4-carbon":   {28.0000, 140.0000, 1.4000},
+		"gemini-4-argon":    {28.0000, 140.0000, 1.4000},
 		"gemini-4-hydrogen": {10.5000, 52.5000, 0.5250},
 		"gemini-3.8-flash":  {5.2500, 26.2500, 0.5250},
 	}
@@ -150,12 +153,12 @@ func TestLoadRatesReconcileGemini(t *testing.T) {
 		assertPrice(t, model, "输出（5.4.4）", r.OutputPriceCNY, w[1])
 		assertPrice(t, model, "缓存读取（5.4.4）", r.CacheReadExplicitCNY, w[2])
 	}
-	// 5.4.4 限价到期列逐字
-	if got := rs.Lookup("gemini-4-carbon").PriceValidUntil; got != "2026-11-30" {
-		t.Fatalf("gemini-4-carbon price_valid_until = %q，期望 2026-11-30（5.4.4）", got)
+	// 限价到期列逐字（config/rates.json 2026-12-14 快照：carbon/argon/hydrogen 无到期日）
+	if got := rs.Lookup("gemini-4-carbon").PriceValidUntil; got != "" {
+		t.Fatalf("gemini-4-carbon price_valid_until = %q，期望空（2026-12-14 快照）", got)
 	}
-	if got := rs.Lookup("gemini-4-argon").PriceValidUntil; got != "2026-11-30" {
-		t.Fatalf("gemini-4-argon price_valid_until = %q，期望 2026-11-30（5.4.4）", got)
+	if got := rs.Lookup("gemini-4-argon").PriceValidUntil; got != "" {
+		t.Fatalf("gemini-4-argon price_valid_until = %q，期望空（2026-12-14 快照）", got)
 	}
 	if got := rs.Lookup("gemini-3.8-flash").PriceValidUntil; got != "2026-12-31" {
 		t.Fatalf("gemini-3.8-flash price_valid_until = %q，期望 2026-12-31（5.4.4）", got)
@@ -335,14 +338,15 @@ func TestLoadRatesReconcileOllama(t *testing.T) {
 	}
 }
 
-// TestLoadRatesRowCount 钉住费率表行数与字段结构：11 张表 27 个数据行
-// （DeepSeek 2 + OpenAI 4 + Anthropic 4（haiku >100K 档行 2026-11-21 移除）+ Gemini 4 + Kimi 1 + 智谱 2 +
-// MiniMax 2 + Grok 1 + Qwen 4 + MiMo 2 + Ollama 1；2026-12-08 新增 qwen4-max / MiniMax-M4），命中 / 写入字段分列互不共用。
+// TestLoadRatesRowCount 钉住费率表行数与字段结构：32 个数据行
+// （2026-12-08 口径 27 行 + 2026-12-14 PR #45 新增 5 行：Claude-Sonnet-5.5、Claude-Opus-5.5、
+// Kimi-K3.1-Pro、AWS-Claude-Opus-4.7、gemini-4-neon；2026-12-28 按 config/rates.json 实数同步），
+// 命中 / 写入字段分列互不共用。
 // 手动复核：export PATH="/opt/homebrew/bin:$PATH" && go test ./internal/cost/ -run TestLoadRatesRowCount -v
 func TestLoadRatesRowCount(t *testing.T) {
 	rs := loadTestRates(t)
-	if len(rs.rows) != 27 {
-		t.Fatalf("费率行数 = %d，期望 27（SDD 5.4 十一张表数据行合计 + 2026-12-08 新增 2 行）", len(rs.rows))
+	if len(rs.rows) != 32 {
+		t.Fatalf("费率行数 = %d，期望 32（2026-12-08 27 行 + 2026-12-14 PR #45 新增 5 行）", len(rs.rows))
 	}
 	// 缓存命中 / 写入分列：qwen3.8-27b 三个字段值互不相同 ⇒ 不是同一个字段记三个名字
 	r := rs.Lookup("qwen3.8-27b")
